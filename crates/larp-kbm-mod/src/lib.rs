@@ -1,0 +1,321 @@
+//! Standalone direct-action keyboard and mouse mod DLL for Larp, Vodka, and Tequila.
+//!
+//! Drop the built `larp_direct_action_kbm.dll` into `Larp/bin/mods/`,
+//! `Vodka/bin/mods/`, or `Tequila/mods/` to enable direct-action keyboard &
+//! mouse controls, map/menu mouse handling, and live keyboard/controller button
+//! prompts out of the box without modifying the host launcher.
+//!
+//! Set `LARP_KBM_MOD=0` to disable this mod without removing the DLL.
+
+pub mod iat;
+pub mod prompts;
+pub mod title;
+pub mod window;
+#[cfg(windows)]
+mod ui;
+
+#[cfg(windows)]
+mod entry {
+    use std::ffi::{OsString, c_void};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use windows_sys::Win32::Foundation::HMODULE;
+    use windows_sys::core::BOOL;
+
+    use crate::{iat, prompts, title, window};
+
+    const DLL_PROCESS_ATTACH: u32 = 1;
+    const DLL_PROCESS_DETACH: u32 = 0;
+
+    static SELF_MODULE: AtomicUsize = AtomicUsize::new(0);
+    static SAVED_PROMPTS: OnceLock<Option<String>> = OnceLock::new();
+    static GAMEINPUT_IAT_BASE: AtomicUsize = AtomicUsize::new(0);
+    static GAMEINPUT_IAT_RVA: AtomicU32 = AtomicU32::new(0);
+    static GAMEINPUT_IAT_ORIG: AtomicUsize = AtomicUsize::new(0);
+    static BOOTSTRAP_READY: AtomicBool = AtomicBool::new(false);
+
+    /// Called by Tequila's mod loader immediately after `LoadLibraryW` (outside
+    /// the OS loader lock and before the title main thread starts). Waits for
+    /// `bootstrap()` to finish restoring host hooks and installing direct-action
+    /// KBM + prompt hooks so the boot screen never races with stock host prompts.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn tequila_mod_init() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !BOOTSTRAP_READY.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Tells Tequila's mod hot-reload host to keep this DLL mapped after
+    /// `tequila_mod_shutdown` so any live `IGameInput*` COM vtable pointer
+    /// held by the title never faults while the newer revision takes over hooks.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn tequila_mod_keep_mapped() -> u32 {
+        1
+    }
+
+    /// Cleanly tears down window subclassing, F10 overlay, IAT hook, and all
+    /// patched title code sites before a newer revision of this DLL loads.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn tequila_mod_shutdown() {
+        set_env("LARP_KBM_MOD_RELOADING", "1");
+        window::shutdown();
+        let base = GAMEINPUT_IAT_BASE.swap(0, Ordering::AcqRel);
+        let iat_rva = GAMEINPUT_IAT_RVA.swap(0, Ordering::AcqRel);
+        let orig_iat = GAMEINPUT_IAT_ORIG.swap(0, Ordering::AcqRel);
+        if base != 0 && iat_rva != 0 && orig_iat != 0 {
+            // SAFETY: restoring the previously saved `GameInputCreate` IAT slot.
+            let _ = unsafe { iat::write_iat_slot(base, iat_rva, orig_iat) };
+        }
+        let self_mod = SELF_MODULE.load(Ordering::Acquire) as HMODULE;
+        if let Some(title_img) = title::find_title_module(self_mod) {
+            let restored = title::restore_all_mod_hooks(&title_img);
+            eprintln!("[larp-kbm-mod] hot-reload shutdown: restored {restored} hook site(s)");
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn DllMain(
+        hinst: HMODULE,
+        reason: u32,
+        reserved: *mut c_void,
+    ) -> BOOL {
+        match reason {
+            DLL_PROCESS_ATTACH => {
+                // SAFETY: valid module handle from the OS loader.
+                unsafe {
+                    windows_sys::Win32::System::LibraryLoader::DisableThreadLibraryCalls(hinst);
+                }
+                SELF_MODULE.store(hinst as usize, Ordering::Release);
+
+                if env_is_zero("LARP_KBM_MOD") {
+                    return 1;
+                }
+
+                // Capture the user's original LARP_PROMPTS before we silence host
+                // prompt hooks on early-load launchers (Vodka / Larp).
+                let _ = SAVED_PROMPTS.set(read_env("LARP_PROMPTS"));
+
+                // Early-load launchers (Vodka, Larp) load mods before `run::run`.
+                // Turning off their older built-in mnk / prompts / nativekbm hooks
+                // avoids hook races and double-hooking; deferred launchers (Tequila)
+                // already have the title mapped and are handled via disk-PE restore.
+                if !title::is_title_mapped(hinst) {
+                    set_env("LARP_MNK", "0");
+                    set_env("LARP_PROMPTS", "0");
+                    set_env("LARP_NATIVE_KBM", "0");
+                }
+
+                let _ = std::thread::Builder::new()
+                    .name("larp-kbm-mod".into())
+                    .spawn(bootstrap);
+            }
+            DLL_PROCESS_DETACH => {
+                // Only tear down on explicit FreeLibrary; on process exit the OS
+                // reclaims threads and handles cleanly.
+                if reserved.is_null() {
+                    larp_hle::modules::gameinput::shutdown();
+                }
+            }
+            _ => {}
+        }
+        1
+    }
+
+    fn bootstrap() {
+        let self_mod = SELF_MODULE.load(Ordering::Acquire) as HMODULE;
+        configure_controls_ini(self_mod);
+
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let (title_img, gameinput_iat_rva) = loop {
+            if let Some(found) = title::find_title_module(self_mod) {
+                // SAFETY: `found.base..found.base + found.size` is the mapped title image.
+                let image_slice = unsafe {
+                    std::slice::from_raw_parts(found.base as *const u8, found.size)
+                };
+                if let Some(iat_rva) = iat::find_import_iat_rva(image_slice, "GameInputCreate") {
+                    // Wait until the host launcher's `bind_imports` has populated the IAT slot.
+                    // SAFETY: `iat_rva` was validated to lie inside the mapped image.
+                    let bound = unsafe { iat::read_iat_slot(found.base, iat_rva) };
+                    if bound != 0 {
+                        break (found, iat_rva);
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                eprintln!("[larp-kbm-mod] timed out waiting for retail title image");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        };
+
+        let reloading = read_env("LARP_KBM_MOD_RELOADING").as_deref() == Some("1");
+        if reloading {
+            set_env("LARP_KBM_MOD_RELOADING", "0");
+            let restored = title::restore_all_mod_hooks(&title_img);
+            eprintln!("[larp-kbm-mod] hot-reload takeover: restored {restored} hook site(s)");
+        } else if title::host_already_hooked_direct_actions(&title_img) {
+            eprintln!("[larp-kbm-mod] host already installed direct-action KBM; standing down");
+            BOOTSTRAP_READY.store(true, Ordering::Release);
+            return;
+        }
+
+        // 1. Immediately hijack the title's `GameInputCreate` IAT slot so the
+        //    title binds to our `larp_hle::modules::gameinput` implementation.
+        let our_gameinput = larp_hle::modules::gameinput::GameInputCreate as *const () as usize;
+        // SAFETY: `gameinput_iat_rva` is the verified IAT slot for `GameInputCreate`.
+        match unsafe { iat::write_iat_slot(title_img.base, gameinput_iat_rva, our_gameinput) } {
+            Ok(prev) => {
+                GAMEINPUT_IAT_BASE.store(title_img.base, Ordering::Release);
+                GAMEINPUT_IAT_RVA.store(gameinput_iat_rva, Ordering::Release);
+                GAMEINPUT_IAT_ORIG.store(prev, Ordering::Release);
+                eprintln!(
+                    "[larp-kbm-mod] GameInputCreate IAT {gameinput_iat_rva:#x} hooked (prev {prev:#x})"
+                );
+                // Initialize the host launcher's own GameInput hub once so its
+                // F10 settings menu and F9 performance HUD polling thread starts
+                // even though the title binds to our direct-action GameInput.
+                if prev != 0
+                    && prev != our_gameinput
+                    && read_env("LARP_KBM_MOD_HOST_GI_INIT").as_deref() != Some("1")
+                {
+                    set_env("LARP_KBM_MOD_HOST_GI_INIT", "1");
+                    type HostGameInputCreate = unsafe extern "system" fn(*mut *const c_void) -> i32;
+                    let mut host_obj: *const c_void = std::ptr::null();
+                    // SAFETY: `prev` is the host launcher's original GameInputCreate pointer.
+                    let host_fn: HostGameInputCreate = unsafe { std::mem::transmute(prev) };
+                    let hr = unsafe { host_fn(&mut host_obj) };
+                    eprintln!("[larp-kbm-mod] initialized host GameInput hub for F10/F9 (hr={hr:#x})");
+                }
+            }
+            Err(err) => {
+                eprintln!("[larp-kbm-mod] failed to hook GameInputCreate IAT: {err}");
+                BOOTSTRAP_READY.store(true, Ordering::Release);
+                return;
+            }
+        }
+
+        // 2. Force our DLL's own `controls_mode()` to Direct and ensure map/camera hooks are enabled.
+        set_env("LARP_CONTROLS", "direct");
+        set_env("LARP_MNK", "1");
+        set_env("LARP_MAP_MOUSE", "full");
+        set_env("LARP_NATIVE_KBM", "0");
+
+        // 3. Restore any older hooks placed by deferred-mod hosts (e.g. Tequila).
+        let restored = title::restore_conflicting_hooks(&title_img);
+        if restored > 0 {
+            eprintln!(
+                "[larp-kbm-mod] restored {restored} host hook site(s) before installing direct-action KBM"
+            );
+        }
+
+        // 4. Install direct-action input, camera mouse, map mouse, vehicle, and prompts hooks.
+        // SAFETY: verified retail build 1.0.2.1 mapped at `title_img.base`.
+        if let Err(err) = unsafe {
+            larp_hle::modules::gameinput::install_actions(title::RETAIL_BUILD_HASH, title_img.base)
+        } {
+            eprintln!("[larp-kbm-mod] install_actions failed: {err}");
+            BOOTSTRAP_READY.store(true, Ordering::Release);
+            return;
+        }
+        // SAFETY: verified retail build 1.0.2.1 mapped at `title_img.base`.
+        unsafe { larp_hle::mapmouse::install(title_img.base) };
+        // SAFETY: verified retail build 1.0.2.1 mapped at `title_img.base`.
+        unsafe { larp_hle::mousehook::install(title_img.base) };
+        // SAFETY: verified retail build 1.0.2.1 mapped at `title_img.base`.
+        unsafe { larp_hle::vehicle::install(title::RETAIL_BUILD_HASH, title_img.base) };
+
+        let saved_prompts = SAVED_PROMPTS.get().and_then(|v| v.as_deref());
+        prompts::install(&title_img, saved_prompts);
+        if reloading {
+            larp_game::prompts::hook::assume_hot_reload_ready();
+        }
+        larp_hle::modules::gameinput::install_dualsense_triggers();
+
+        eprintln!(
+            "[larp-kbm-mod] direct-action KBM active (base {:#x})",
+            title_img.base
+        );
+        BOOTSTRAP_READY.store(true, Ordering::Release);
+
+        // 5. Watch for the presentation window and subclass its WNDPROC.
+        window::watch_loop();
+    }
+
+    /// If `LARP_CONTROLS_INI` is unset and `controls.ini` exists beside this mod
+    /// DLL, point `LARP_CONTROLS_INI` at it so users can configure bindings
+    /// right inside `mods/`.
+    fn configure_controls_ini(self_mod: HMODULE) {
+        if read_env("LARP_CONTROLS_INI").is_some() {
+            return;
+        }
+        let mut buf = vec![0u16; 4096];
+        // SAFETY: valid HMODULE and writable UTF-16 buffer.
+        let len = unsafe {
+            windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW(
+                self_mod,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+            )
+        };
+        if len == 0 || len as usize >= buf.len() {
+            return;
+        }
+        let dll_path = PathBuf::from(OsString::from_wide(&buf[..len as usize]));
+        if let Some(candidate) = dll_path.parent().map(|d| d.join("controls.ini"))
+            && candidate.is_file()
+            && let Some(text) = candidate.to_str()
+        {
+            set_env("LARP_CONTROLS_INI", text);
+        }
+    }
+
+    fn read_env(name: &str) -> Option<String> {
+        let wide_name: Vec<u16> = std::ffi::OsStr::new(name)
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let mut buf = vec![0u16; 512];
+        // SAFETY: NUL-terminated UTF-16 name and writable buffer.
+        let len = unsafe {
+            windows_sys::Win32::System::Environment::GetEnvironmentVariableW(
+                wide_name.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+            )
+        };
+        if len == 0 || len as usize >= buf.len() {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+
+    fn env_is_zero(name: &str) -> bool {
+        read_env(name).is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    }
+
+    fn set_env(name: &str, value: &str) {
+        let wide_name: Vec<u16> = std::ffi::OsStr::new(name)
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let wide_val: Vec<u16> = std::ffi::OsStr::new(value)
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        // SAFETY: both pointers are NUL-terminated UTF-16 strings.
+        unsafe {
+            windows_sys::Win32::System::Environment::SetEnvironmentVariableW(
+                wide_name.as_ptr(),
+                wide_val.as_ptr(),
+            );
+        }
+    }
+}
