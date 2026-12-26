@@ -36,6 +36,7 @@ No launcher executable modifications are required.
 - **F8 key bindings**: Open the English editor to change primary and alternate bindings or reset rows and categories. Game prompts update live. Close with F8 or X to return to the game.
 - **Button prompt style**: Defaults to live auto-switching. Override with `LARP_PROMPTS=keys|playstation|nintendo|xbox|auto`.
 - **Temporarily disable**: Set `LARP_KBM_MOD=0` without deleting the DLL.
+<img width="960" height="680" alt="image" src="https://github.com/user-attachments/assets/8bedf6b9-f660-4f5b-8225-65ab1d2ea5a8" />
 
 ## Building from Source
 
