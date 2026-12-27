@@ -201,18 +201,25 @@ pub fn host_already_hooked_direct_actions(title: &TitleImage) -> bool {
     bytes != UPDATE_CALL_BYTES
 }
 
-/// Restores any hook sites previously patched by an older host launcher
-/// (Tequila/Vodka `mouselook`, `native_actions`, `vehicle`, `prompts`) back to
-/// the original bytes from the title PE on disk so our hooks install cleanly.
+/// Restores only the non-prompt conflicting code sites (leaving early-installed
+/// prompt hooks intact on Tequila Native cold start).
 #[cfg(windows)]
-pub fn restore_conflicting_hooks(title: &TitleImage) -> usize {
+pub fn restore_conflicting_non_prompt_hooks(title: &TitleImage) -> usize {
     let mut restored = 0usize;
-
     for &(rva, len) in CONFLICTING_CODE_SITES {
         if restore_code_site(title, rva, len) {
             restored += 1;
         }
     }
+    restored
+}
+
+/// Restores any hook sites previously patched by an older host launcher
+/// (Tequila/Vodka `mouselook`, `native_actions`, `vehicle`, `prompts`) back to
+/// the original bytes from the title PE on disk so our hooks install cleanly.
+#[cfg(windows)]
+pub fn restore_conflicting_hooks(title: &TitleImage) -> usize {
+    let mut restored = restore_conflicting_non_prompt_hooks(title);
 
     let key_prompts = larp_game::KNOWN_BUILDS[0].key_prompts;
     if restore_code_site(
@@ -233,8 +240,14 @@ pub fn restore_conflicting_hooks(title: &TitleImage) -> usize {
 }
 
 /// Restores all code sites patched by this mod (direct-action hooks, camera,
-/// map mouse, vehicle, and prompts) back to the original PE bytes so a newer
-/// revision can hot-reload cleanly.
+/// map mouse, vehicle, and reloadable prompt hooks) back to the original PE
+/// bytes so a newer revision can hot-reload cleanly.
+///
+/// Intentionally leaves `movie_address_builder` pointing at the initial
+/// revision (kept mapped via `tequila_mod_keep_mapped`), which owns the
+/// boot-time `Request::HandedOver` `input_icons.gfx` cache so every Scaleform
+/// VM (including all TV console games) keeps receiving rewritten keycap SWFs
+/// across unlimited hot-reloads.
 #[cfg(windows)]
 pub fn restore_all_mod_hooks(title: &TitleImage) -> usize {
     let mut restored = 0usize;
@@ -244,7 +257,19 @@ pub fn restore_all_mod_hooks(title: &TitleImage) -> usize {
     if write_if_different((title.base + SCENE_CTX_CALL_RVA) as *mut u8, &SCENE_CTX_CALL_BYTES) {
         restored += 1;
     }
-    restored + restore_conflicting_hooks(title)
+    restored += restore_conflicting_non_prompt_hooks(title);
+    let key_prompts = larp_game::KNOWN_BUILDS[0].key_prompts;
+    if restore_code_site(
+        title,
+        key_prompts.class_lookup.0 as usize,
+        key_prompts.class_lookup_entry.len(),
+    ) {
+        restored += 1;
+    }
+    if restore_pointer_slot(title, key_prompts.input_resolver.0 as usize) {
+        restored += 1;
+    }
+    restored
 }
 
 #[cfg(windows)]

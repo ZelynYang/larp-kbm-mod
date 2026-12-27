@@ -93,7 +93,7 @@ impl State {
             if vk == 0x1b {
                 self.capture = None;
                 self.note = "Change cancelled".into();
-            } else if vk != 0x77 {
+            } else if vk != 0x74 {
                 let name = gameinput::action_key_name(vk);
                 if gameinput::action_key_vk(&name) == Some(vk) {
                     self.capture = None;
@@ -238,7 +238,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             return None;
         }
-        wm::WM_CLOSE | wm::WM_KEYUP if msg == wm::WM_CLOSE || wp == 0x77 => {
+        wm::WM_CLOSE | wm::WM_KEYUP if msg == wm::WM_CLOSE || wp == 0x74 => {
             dismiss(hwnd, msg != wm::WM_CLOSE || wp == 0);
         }
         wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN if wp <= 0xff => {

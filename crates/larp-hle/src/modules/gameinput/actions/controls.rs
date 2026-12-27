@@ -41,6 +41,8 @@ pub(super) const THROW: u32 = 0x0d1c_ac3e;
 pub(super) const VEHICLE_ARM: u32 = 0x2314_77f0;
 /// An app of the phone offered by a key of its own.
 pub(super) const QUICK_APP: u32 = 0xbd38_566b;
+/// Suppressor attach/detach in the weapon customize sub-page.
+pub(super) const CUSTOMIZE_SUPPRESSOR: u32 = 0xff9d_2e42;
 
 /// Copies the title's bytes at an address into the buffer; `false` if they cannot be read.
 type Memory = Box<dyn FnMut(usize, &mut [u8]) -> bool>;
@@ -92,7 +94,7 @@ fn field(table: usize, n: usize, offset: usize) -> Option<usize> {
 impl Controls {
     fn over(memory: Memory) -> Self {
         // Known from the start, so that the first tick looks for all of them at once.
-        let groups: [&[u32]; 10] = [&TIMED, &[FOCUS, AUTOPILOT, GALLERY_ENTRY, THROW, VEHICLE_ARM, QUICK_APP], &SHOP_UNLOAD,
+        let groups: [&[u32]; 10] = [&TIMED, &[FOCUS, AUTOPILOT, GALLERY_ENTRY, THROW, VEHICLE_ARM, QUICK_APP, CUSTOMIZE_SUPPRESSOR], &SHOP_UNLOAD,
             &WITHDRAW, &PHONE_AMOUNT, &DRESS_PROMPT, &DRESS, &GALLERY_MENU, &DESTINATIONS, &SHOWER];
         let mut known: Vec<(u32, Option<usize>)> = Vec::with_capacity(32);
         for &hash in groups.into_iter().flatten() {
@@ -190,7 +192,7 @@ impl Controls {
     /// Something to focus on, before or while its control is held.
     pub(super) fn focus_target(&mut self) -> bool {
         self.get(FOCUS).is_some_and(|control| {
-            matches!((control.state, control.mode), (1 | 3, 8 | 14) | (2 | 4, 14))
+            matches!((control.state, control.mode & 0xF), (1 | 3, 8 | 14) | (2 | 4, 14))
         })
     }
 

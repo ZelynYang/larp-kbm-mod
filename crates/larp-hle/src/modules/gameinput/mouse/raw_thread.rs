@@ -42,6 +42,31 @@ use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 /// The thread holds the mouse's raw input now.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The message-only window owned by the active raw-input thread (0 when stopped).
+static THREAD_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Re-asserts raw mouse registration on the active raw-input thread's window
+/// (e.g. after a host launcher's `WNDPROC` re-registered raw mouse on `WM_ACTIVATE`).
+pub(super) fn reassert() {
+    if !ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let hwnd = THREAD_HWND.load(Ordering::Acquire);
+    if hwnd == 0 {
+        return;
+    }
+    let _ = take_mouse(hwnd as HWND);
+}
+
+/// Stops the active raw-input thread cleanly (for live mod DLL hot-reload).
+pub(super) fn stop() {
+    let hwnd = THREAD_HWND.swap(0, Ordering::AcqRel);
+    ACTIVE.store(false, Ordering::Release);
+    if hwnd != 0 {
+        // SAFETY: posting WM_QUIT to our own message-only window's thread wakes GetMessageW.
+        let _ = unsafe { wm::PostMessageW(hwnd as HWND, wm::WM_QUIT, 0, 0) };
+    }
+}
 /// The ownership check's timer on the thread's window, and its period.
 const OWNER_TIMER: usize = 1;
 const OWNER_CHECK_MS: u32 = 1000;
@@ -205,40 +230,6 @@ fn still_ours(ours: usize) -> bool {
     }
 }
 
-fn keep_tequila_mouse(hwnd: HWND, game: usize) -> bool {
-    let Some(devices) = registered() else { return true };
-    let owner = mouse_owner(&devices, hwnd as usize);
-    if owner == MouseOwner::Ours {
-        return true;
-    }
-    ACTIVE.store(false, Ordering::Release);
-    let MouseOwner::Other(target) = owner else {
-        return true;
-    };
-    let mut class = [0u16; 64];
-    // SAFETY: the registered window handle is used only for a class query.
-    let len = unsafe { wm::GetClassNameW(target as HWND, class.as_mut_ptr(), 64) };
-    let legacy_sink = len > 0
-        && class[..len as usize].iter().copied().eq("VodkaRawMouseInput".encode_utf16());
-    if target != game && !legacy_sink {
-        return true;
-    }
-    if forward_target(super::is_captured(), super::capture_hwnd()) != Some(game) {
-        return true;
-    }
-    // SAFETY: foreground window query takes no arguments.
-    if unsafe { wm::GetForegroundWindow() } as usize != game {
-        return true;
-    }
-    take_mouse(hwnd).is_ok()
-}
-
-static TEQUILA_STOP: AtomicBool = AtomicBool::new(false);
-
-pub(super) fn stop_tequila() {
-    TEQUILA_STOP.store(true, Ordering::Release);
-}
-
 /// Whether a stopping thread removes the mouse registration: only when the
 /// list says it is still its own. One another part of the process took is
 /// that part's; with an unreadable list nothing is removed on a guess (the
@@ -345,14 +336,15 @@ fn close(hwnd: HWND, timer: bool) {
 /// Makes the window, registers the mouse to it if [`start`] still waits
 /// ([`Handoff::register`]) and runs its messages until the mouse is taken
 /// from it.
-fn run(handoff: &Handoff, tequila_window: Option<usize>) {
+fn run(handoff: &Handoff) {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
     // SAFETY: this thread only; it reads a few bytes a millisecond, so a
     // busy CPU should not delay it behind the title's workers.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-    // Hot-reloaded DLLs stay mapped, so a shared class name would reuse an old WNDPROC.
-    let class: Vec<u16> = format!("LarpRawMouse-{:#p}\0", wndproc as *const ())
+    // Unique class name per module so the mod never collides with the host
+    // launcher's own `LarpRawMouse` class or an earlier kept-mapped revision.
+    let class: Vec<u16> = format!("LarpRawMouse_{:x}\0", wndproc as *const () as usize)
         .encode_utf16()
         .collect();
     // SAFETY: null asks for this executable's module.
@@ -372,6 +364,7 @@ fn run(handoff: &Handoff, tequila_window: Option<usize>) {
         hIconSm: std::ptr::null_mut(),
     };
     // SAFETY: a filled class with a static procedure and a NUL-ended name.
+    // An existing class (a second start) is fine.
     unsafe { wm::RegisterClassExW(&wc) };
     // SAFETY: a message-only window of this thread.
     let hwnd = unsafe {
@@ -401,7 +394,9 @@ fn run(handoff: &Handoff, tequila_window: Option<usize>) {
         return;
     }
     match handoff.register(|| take_mouse(hwnd)) {
-        Some(true) => {}
+        Some(true) => {
+            THREAD_HWND.store(hwnd as usize, Ordering::Release);
+        }
         Some(false) => {
             close(hwnd, true);
             return;
@@ -419,17 +414,18 @@ fn run(handoff: &Handoff, tequila_window: Option<usize>) {
     // SAFETY: the message loop of this thread's window.
     while unsafe { wm::GetMessageW(&mut msg, hwnd, 0, 0) } > 0 {
         if msg.message == wm::WM_TIMER && msg.wParam == OWNER_TIMER {
-            if !tequila_window.map_or_else(
-                || still_ours(hwnd as usize),
-                |game| !TEQUILA_STOP.load(Ordering::Acquire) && keep_tequila_mouse(hwnd, game),
-            ) {
+            if !ACTIVE.load(Ordering::Acquire) {
                 break;
+            }
+            if !still_ours(hwnd as usize) {
+                let _ = take_mouse(hwnd);
             }
             continue;
         }
         // SAFETY: a message this loop just took.
         unsafe { wm::DispatchMessageW(&msg) };
     }
+    THREAD_HWND.store(0, Ordering::Release);
     hand_back(hwnd);
     close(hwnd, true);
 }
@@ -437,14 +433,12 @@ fn run(handoff: &Handoff, tequila_window: Option<usize>) {
 /// Starts the thread once and waits up to half a second for it to hold
 /// the mouse; logs the outcome. Without it the game window reads the mouse,
 /// and a thread that gets ready later does not take it.
-pub(super) fn start(tequila_window: Option<usize>) {
+pub(super) fn start() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
         let handoff = Arc::new(Handoff::new());
         let theirs = Arc::clone(&handoff);
-        match std::thread::Builder::new().name("larp-raw-mouse".into())
-            .spawn(move || run(&theirs, tequila_window))
-        {
+        match std::thread::Builder::new().name("larp-raw-mouse".into()).spawn(move || run(&theirs)) {
             Ok(_) => match handoff.wait(START_WAIT) {
                 Outcome::Registered => tracing::info!(
                     "mouse: raw input read on its own thread (mouse_raw_thread / LARP_MOUSE_RAW_THREAD)"

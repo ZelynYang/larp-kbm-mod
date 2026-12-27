@@ -33,7 +33,7 @@ mod nintendo;
 mod playstation;
 mod actions;
 
-pub use actions::{pause_menu_context, pause_text_scroll_active, race_scoreboard_prompt, vehicle_select_prompt, mouse_left_stick_prompt, cutting_prompt, puzzle_stick_prompt, view_menu_prompt, menu_scroll_prompt, computer_move_prompt, vehicle_arm_prompt, ai_scan_prompts, shower_prompts, context_interaction_prompts, binocular_mouse_prompt, shop_extra_prompts, buddy_menu_bindings, contextual_ad_prompt, destination_bindings_active, paint_shop_prompts, vehicle_shop_controls, frontend_menu_controls, gallery_entry_active, gallery_view_prompt, foot_radio_menu_prompt, vehicle_audio_transition_prompt, dress_key_prompt, vehicle_rev_observer, paper_inspect_zoom_prompt, phone_amount_prompt, atm_prompt, withdraw_prompt, shop_unload_prompt, shop_return_prompt, map_menu_prompt, phone_qe_prompt, third_video_game_prompt, fourth_video_game_prompt, couch_television_prompt, arcade_selection_prompt, video_game_cards_prompt, video_game_move_prompt, video_game_twin_prompt, video_game_mouse_prompt, aircraft_prompts, wheel_heal_prompt, vehicle_registration_prompt, radar_location_prompt, minigame_trigger_prompt, gym_space_prompt, meditation_prompt, pool_placement_prompt, grapple_counter_prompt, fishing_actions, browse_mouse_prompt, camera_view_prompt, timed_mouse_prompt, inspect_rotation_actions, wardrobe_prompt, focus_mouse_prompt, television_view_prompt, television_prompt, alarm_prompt, bomb_placement_prompt, nightclub_keys, nightclub_prompt, NightclubKeys, phone_button_actions, phone_call_answer_allowed, phone_call_context, phone_call_hangup_ready, photo_button_actions, update_action_keys, use_action_keys, vehicle_audio_actions};
+pub use actions::{autopilot_prompt, customize_subpage_active, customize_suppressor_active, customize_suppressor_prompt, pause_menu_context, pause_text_scroll_active, race_scoreboard_prompt, vehicle_select_prompt, mouse_left_stick_prompt, cutting_prompt, puzzle_stick_prompt, view_menu_prompt, menu_scroll_prompt, computer_move_prompt, vehicle_arm_prompt, ai_scan_prompts, shower_prompts, context_interaction_prompts, binocular_mouse_prompt, shop_extra_prompts, buddy_menu_bindings, contextual_ad_prompt, destination_bindings_active, paint_shop_prompts, vehicle_shop_controls, frontend_menu_controls, gallery_entry_active, gallery_view_prompt, foot_radio_menu_prompt, vehicle_audio_transition_prompt, dress_key_prompt, vehicle_rev_observer, paper_inspect_zoom_prompt, phone_amount_prompt, atm_prompt, withdraw_prompt, shop_unload_prompt, shop_return_prompt, map_menu_prompt, phone_qe_prompt, third_video_game_prompt, fourth_video_game_prompt, couch_television_prompt, arcade_selection_prompt, video_game_cards_prompt, video_game_move_prompt, video_game_twin_prompt, video_game_mouse_prompt, aircraft_prompts, wheel_heal_prompt, vehicle_registration_prompt, radar_location_prompt, minigame_trigger_prompt, gym_space_prompt, meditation_prompt, pool_placement_prompt, grapple_counter_prompt, fishing_actions, browse_mouse_prompt, camera_view_prompt, timed_mouse_prompt, inspect_rotation_actions, wardrobe_prompt, focus_mouse_prompt, television_view_prompt, television_prompt, alarm_prompt, bomb_placement_prompt, nightclub_keys, nightclub_prompt, NightclubKeys, phone_button_actions, phone_call_answer_allowed, phone_call_context, phone_call_hangup_ready, photo_button_actions, update_action_keys, use_action_keys, vehicle_audio_actions};
 
 /// What the icon movie's button pictures become.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1458,6 +1458,10 @@ pub(crate) fn with_alternates(
     let space = icon_class(b"platform_xbsx", actions::FIRST_ICON + 0x20);
     let space_available = movie.classes().ok_or(Refusal::Unreadable)?.iter().any(|(_, name)| *name == space)
         && exported.iter().any(|look| look.style == Some(Style::KeyCaps) && look.numbers & (1 << 30) != 0);
+    let q_key = icon_class(b"platform_xbsx", actions::FIRST_ICON + u32::from(b'Q'));
+    let q_available = movie.classes().ok_or(Refusal::Unreadable)?.iter().any(|(_, name)| *name == q_key);
+    let e_key = icon_class(b"platform_xbsx", actions::FIRST_ICON + u32::from(b'E'));
+    let e_available = movie.classes().ok_or(Refusal::Unreadable)?.iter().any(|(_, name)| *name == e_key);
     let mut live: Vec<(u32, [Vec<u8>; LOOKS.len()])> = (0..u64::BITS)
         .filter(|number| any & (1 << number) != 0)
         .map(|number| {
@@ -1474,6 +1478,8 @@ pub(crate) fn with_alternates(
             let mut classes = LOOKS.map(class);
             if number == 37 && mouse_available { classes[1] = mouse.clone(); }
             if number == 30 && space_available { classes[1] = space.clone(); }
+            if number == 34 && q_available { classes[1] = q_key.clone(); }
+            if number == 36 && e_available { classes[1] = e_key.clone(); }
             (number, classes)
         })
         .collect();

@@ -32,7 +32,7 @@ pub(crate) const CATALOG: &[(&str, &str, &str, &str, &[&str])] = &[
     ("action_19", "[019] Unidentified action", "F", "Action 19. Meaning unverified. Suggested PC binding inferred from native input source(s) 0x3004; independently editable.", &[]),
     ("action_20", "[020] Unidentified action", "Space", "Action 20. Meaning unverified. Suggested PC binding inferred from native input source(s) 0x3006; independently editable.", &[]),
     ("action_21", "[021] Unidentified action", "R", "Action 21. Meaning unverified. Suggested PC binding inferred from native input source(s) 0x3007; independently editable.", &[]),
-    ("action_22", "[022] Unidentified action", "Backspace", "Action 22. Meaning unverified. Suggested PC binding inferred from native input source(s) 0x3005; independently editable.", &[]),
+    ("action_22", "[022] Unidentified action", "X", "Action 22. Equipment wheel secondary pack / drop action (bound to X).", &[]),
     ("action_23", "[023] Unidentified action", "none", "Action 23. No registered action or default input source in the observed session; meaning unknown.", &[]),
     ("input_select_next_wheel", "[024] Select Next Wheel", "Mouse3", "Action 24. PC convention; not individually gameplay-verified.", &["action_24"]),
     ("input_select_item_wheel", "[025] Select Item Wheel", "F4", "Action 25. PC convention; not individually gameplay-verified.", &["action_25"]),
@@ -113,7 +113,7 @@ pub(crate) const CATALOG: &[(&str, &str, &str, &str, &[&str])] = &[
     ("input_switch_firing_mode", "[100] Switch Firing Mode", "B", "Action 100. PC convention; not individually gameplay-verified.", &["action_100"]),
     ("input_context", "[101] Context", "F", "Action 101. PC convention; not individually gameplay-verified.", &["action_101"]),
     ("input_context_secondary", "[102] Context Secondary", "F", "Action 102. PC convention; not individually gameplay-verified.", &["action_102"]),
-    ("input_weapon_special", "[103] Weapon Special", "F", "Action 103. PC convention; not individually gameplay-verified.", &["action_103"]),
+    ("input_weapon_special", "[103] Weapon Special", "Space", "Action 103. Tactical flashlight toggle while aiming; rebound from F to Space to avoid conflict with weapon swap.", &["action_103"]),
     ("input_weapon_special_two", "[104] Weapon Special Two", "E", "Action 104. PC convention; not individually gameplay-verified.", &["action_104"]),
     ("input_dive", "[105] Dive", "Ctrl", "Action 105. PC convention; not individually gameplay-verified.", &["action_105"]),
     ("input_drop_weapon", "[106] Drop Weapon", "Delete", "Action 106. PC convention; not individually gameplay-verified.", &["action_106"]),
@@ -1182,6 +1182,10 @@ static FOURTH_VIDEO_GAME_ACTIVE: AtomicBool = AtomicBool::new(false);
 static THIRD_VIDEO_GAME_MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ARCADE_SELECTION_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MENU_SCROLL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static MENU_SCROLL_ESC_GATE: AtomicBool = AtomicBool::new(false);
+static CUTTING_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CUTTING_LEVEL: AtomicU32 = AtomicU32::new(0);
+static COMPUTER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TWIN_SHOOTER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static NEW_GAME_AIM_X: AtomicU32 = AtomicU32::new(0.25f32.to_bits());
 static NEW_GAME_AIM_Y: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
@@ -1204,9 +1208,23 @@ unsafe extern "C" fn scene_context(regs: *mut larp_loader::callhook::Regs) {
         0xb79e_b3b1 => &DRONE_CONTEXT_AT,
         0x4f7f_8071 => &CAMERA_VIEW_CONTEXT_AT,
         0x947a_35e5 | 0x929e_0a34 => { ACTIVE_TV_GAME.store(1, Ordering::Release); return; }
-        0xc8a2_cac4 | 0xb8a7_0c2e | 0xa21d_5243 => { ACTIVE_TV_GAME.store(2, Ordering::Release); return; }
+        0xc8a2_cac4 => {
+            ACTIVE_TV_GAME.store(2, Ordering::Release);
+            TWIN_SHOOTER_ACTIVE.store(false, Ordering::Release);
+            return;
+        }
+        0xb8a7_0c2e | 0xa21d_5243 => {
+            ACTIVE_TV_GAME.store(2, Ordering::Release);
+            TWIN_SHOOTER_ACTIVE.store(true, Ordering::Release);
+            return;
+        }
         0xdd4d_bd7a | 0x7fb8_07a3 => { ACTIVE_TV_GAME.store(3, Ordering::Release); return; }
         0xdd1e_5fa9 => { ACTIVE_TV_GAME.store(4, Ordering::Release); return; }
+        0x93ed_4b55 | 0x3b23_f0a2 => {
+            ACTIVE_TV_GAME.store(0, Ordering::Release);
+            TWIN_SHOOTER_ACTIVE.store(false, Ordering::Release);
+            return;
+        }
         _ => return,
     };
     target.store(super::now().saturating_add(1), Ordering::Release);
@@ -1432,6 +1450,10 @@ pub(super) fn third_video_game_menu_active() -> bool { THIRD_VIDEO_GAME_MENU_ACT
 
 pub(super) fn arcade_selection_active() -> bool { ARCADE_SELECTION_ACTIVE.load(Ordering::Acquire) }
 pub(super) fn menu_scroll_active() -> bool { MENU_SCROLL_ACTIVE.load(Ordering::Acquire) }
+pub(super) fn menu_scroll_esc_gated() -> bool { MENU_SCROLL_ESC_GATE.load(Ordering::Acquire) }
+pub(super) fn cutting_active() -> bool { CUTTING_ACTIVE.load(Ordering::Acquire) }
+pub(super) fn cutting_level() -> f32 { f32::from_bits(CUTTING_LEVEL.load(Ordering::Acquire)) }
+pub(super) fn computer_active() -> bool { COMPUTER_ACTIVE.load(Ordering::Acquire) }
 
 pub(super) fn twin_shooter_active() -> bool { TWIN_SHOOTER_ACTIVE.load(Ordering::Acquire) }
 
@@ -2222,7 +2244,7 @@ fn wheel_pad(bindings: &[Binding], hashes: &[u32], keys: &[KeyState], buttons: u
     if value(19) > 0.0 { pad.buttons |= Y; }
     if value(20) > 0.0 { pad.buttons |= A; }
     if value(21) > 0.0 { pad.buttons |= X; }
-    if value(22) > 0.0 { pad.buttons |= B; }
+    if mouse::bound_vk_held(keys, buttons, b'X') { pad.buttons |= B; }
     pad
 }
 
@@ -2252,8 +2274,18 @@ pub(super) fn direct_pad(keys: &[KeyState], buttons: u32, seat: crate::vehicle::
     }
     if VEHICLE_SHOP.load(Ordering::Acquire) {
         let mut pad = PadState::default();
-        for (key, button) in [(0x20, A), (b'R', B), (b'A', super::LEFT), (b'D', super::RIGHT)] {
+        for (key, button) in [
+            (0x20, A),
+            (b'R', B),
+            (b'W', super::UP),
+            (b'S', super::DOWN),
+            (b'A', super::LEFT),
+            (b'D', super::RIGHT),
+        ] {
             if mouse::bound_vk_held(keys, buttons, key) { pad.buttons |= button; }
+        }
+        if FOOT_SHOP.load(Ordering::Acquire) && mouse::bound_vk_held(keys, buttons, b'G') {
+            pad.buttons |= X;
         }
         return pad;
     }
@@ -2519,9 +2551,9 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
     let video_game_move = tv_game == 2;
     NEW_VIDEO_GAME_ACTIVE.store(video_game_move, Ordering::Release);
     NEW_VIDEO_GAME_MENU_ACTIVE.store(video_game_move && contexts.contains(&0xfb6f_e25b), Ordering::Release);
-    if !video_game_move || contexts.iter().any(|context| [0xc8a2_cac4, 0xb8a7_0c2e].contains(context)) {
+    if !video_game_move || contexts.contains(&0xc8a2_cac4) {
         TWIN_SHOOTER_ACTIVE.store(false, Ordering::Release);
-    } else if contexts.contains(&0xa21d_5243) {
+    } else if contexts.iter().any(|context| [0xb8a7_0c2e, 0xa21d_5243].contains(context)) {
         TWIN_SHOOTER_ACTIVE.store(true, Ordering::Release);
     }
     larp_game::prompts::video_game_move_prompt(video_game_move);
@@ -2633,29 +2665,36 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
         AUDIO_PROMPT_UNTIL.store(0, Ordering::Relaxed);
     }
     larp_game::prompts::vehicle_audio_transition_prompt(in_vehicle && now < AUDIO_PROMPT_UNTIL.load(Ordering::Relaxed));
-    thread_local! { static MEDITATION_POSITION: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((0.0, 0.0)) }; }
-    let meditation_position = MEDITATION_POSITION.with(|position| {
-        let (x, y) = position.get();
-        let next = if enabled && scene == Scene::Meditation { ((x + dx).clamp(-1.0, 1.0), (y + dy).clamp(-1.0, 1.0)) } else { (0.0, 0.0) };
-        position.set(next);
+    static MEDITATION_POSITION: Mutex<(f32, f32)> = Mutex::new((0.0, 0.0));
+    let meditation_position = {
+        let mut position = MEDITATION_POSITION.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y) = *position;
+        let next = if enabled && scene == Scene::Meditation {
+            ((x + dx).clamp(-1.0, 1.0), (y + dy).clamp(-1.0, 1.0))
+        } else {
+            (0.0, 0.0)
+        };
+        *position = next;
         next
-    });
+    };
     let puzzle = if enabled && mouse::mouse_captured() { candidate } else { mouse::PuzzleMode::None };
     set_puzzle_mode(puzzle, if puzzle == mouse::PuzzleMode::None { 0 } else { candidate_context });
-    thread_local! {
-        static FOCUS_SEEN: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
-        static FOCUS_LATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
+    static FOCUS_STATE: Mutex<(Option<Instant>, bool)> = Mutex::new((None, false));
     let focus_context = enabled && scene == Scene::Normal && contexts.contains(&name_hash("OnFoot"));
     let target = focus_context && controls.focus_target();
-    let focus = FOCUS_SEEN.with(|seen| FOCUS_LATCH.with(|held| {
+    let focus = {
+        let mut state = FOCUS_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        if !focus_context { seen.set(None); held.set(false); return false; }
-        if target { seen.set(Some(now)); }
-        if buttons & mouse::MB_RIGHT == 0 { held.set(false); }
-        else if seen.get().is_some_and(|at| now.saturating_duration_since(at) <= Duration::from_millis(300)) { held.set(true); }
-        held.get()
-    }));
+        if !focus_context {
+            *state = (None, false);
+            false
+        } else {
+            if target { state.0 = Some(now); }
+            if buttons & mouse::MB_RIGHT == 0 { state.1 = false; }
+            else if state.0.is_some_and(|at| now.saturating_duration_since(at) <= Duration::from_millis(300)) { state.1 = true; }
+            state.1
+        }
+    };
     FOCUS_HELD.store(focus, Ordering::Release);
     larp_game::prompts::focus_mouse_prompt(focus_context && (target || focus));
     CURRENT_SCENE.store(scene as u8, Ordering::Release);
@@ -2670,8 +2709,12 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
     let dance_stop = enabled && scene == Scene::Normal && contexts.contains(&name_hash("OnFoot"))
         && contexts.contains(&0x4d5d_dfae);
     larp_game::prompts::context_interaction_prompts(false, dance_stop);
-    larp_game::prompts::binocular_mouse_prompt(enabled && scene == Scene::Normal
-        && contexts.contains(&name_hash("OnFoot")) && contexts.contains(&0x632d_f0af));
+    let binocular = enabled && scene == Scene::Normal
+        && contexts.contains(&name_hash("OnFoot")) && contexts.contains(&0x632d_f0af);
+    larp_game::prompts::binocular_mouse_prompt(binocular);
+    larp_game::prompts::customize_suppressor_prompt(
+        binocular && controls.state(controls::CUSTOMIZE_SUPPRESSOR) != 0,
+    );
     larp_game::prompts::contextual_ad_prompt(enabled && contexts.contains(&name_hash("OnFoot"))
         && contexts.contains(&0xbf02_50a2)
         && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673));
@@ -2793,6 +2836,7 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
     let game_keys = if pool_aim { pool_filtered.as_slice() } else { action_keys };
     let autopilot = enabled && mouse::mouse_captured() && contexts.contains(&name_hash("InVehicle"))
         && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673) && controls.autopilot();
+    larp_game::prompts::autopilot_prompt(autopilot);
     let onfoot_shop = enabled && matches!(scene, Scene::Wardrobe | Scene::OnFootShop) && contexts.contains(&name_hash("OnFoot")) && contexts.contains(&0xed4a_bc4c);
     let shop_confirm_active = enabled && contexts.contains(&name_hash("OnFoot")) && contexts.contains(&0xed4a_bc4c)
         && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
@@ -2811,6 +2855,7 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
     VEHICLE_SHOP.store(vehicle_shop || foot_shop, Ordering::Release);
     larp_game::prompts::vehicle_shop_controls(vehicle_shop || foot_shop);
     let shop_ad = (onfoot_shop || vehicle_shop) && (mouse::bound_vk_held(game_keys, 0, b'A') || mouse::bound_vk_held(game_keys, 0, b'D'));
+    let shop_ws = (vehicle_shop || foot_shop || paint_type) && (mouse::bound_vk_held(game_keys, 0, b'W') || mouse::bound_vk_held(game_keys, 0, b'S'));
     counter_filtered.clear();
     if scene == Scene::GrappleCounter {
         let counter_binding = target_binding(&bindings, hashes, 322);
@@ -2843,9 +2888,11 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
     MENU_SCROLL_ACTIVE.store(menu_scroll, Ordering::Release);
     larp_game::prompts::view_menu_prompt(view_menu);
     larp_game::prompts::menu_scroll_prompt(menu_scroll);
-    larp_game::prompts::computer_move_prompt(enabled && contexts.contains(&0xbf42_2ddf)
+    let computer = enabled && contexts.contains(&0xbf42_2ddf)
         && (contexts.contains(&0xf44a_b179) || contexts.contains(&0xb478_7757))
-        && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673));
+        && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
+    COMPUTER_ACTIVE.store(computer, Ordering::Release);
+    larp_game::prompts::computer_move_prompt(computer);
     // What the player's own binding of an action says, whatever this scene makes of it.
     let configured = |index| binding_value(&base_bindings, hashes, index, keys, buttons) > 0.0;
     current.0.clear();
@@ -2885,6 +2932,7 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
             if shop_unload && mouse::bound_vk_held(game_keys, buttons, b'E') && Some(hash) == hashes.get(434).copied() { continue; }
             if shop_unload && mouse::bound_vk_held(game_keys, buttons, b'F') && Some(hash) == hashes.get(428).copied() { continue; }
             if shop_ad && [378, 379, 441, 442, 451].into_iter().any(|index| Some(hash) == hashes.get(index).copied()) { continue; }
+            if shop_ws && [439, 440, 452].into_iter().any(|index| Some(hash) == hashes.get(index).copied()) { continue; }
             if arcade_selection && ((Some(hash) == hashes.get(61).copied() && mouse::bound_vk_held(game_keys, buttons, b'R'))
                 || (Some(hash) == hashes.get(427).copied() && mouse::bound_vk_held(game_keys, buttons, 0x20))
                 || (Some(hash) == hashes.get(394).copied() && mouse::bound_vk_held(game_keys, buttons, 0x1b))) { continue; }
@@ -2950,13 +2998,24 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
             current.insert(hashes[306], f32::from_bits(ARM_WHEEL_VALUE.load(Ordering::Relaxed)));
         }
     }
-    if menu_scroll {
+    let menu_scroll_esc = mouse::bound_vk_held(game_keys, buttons, 0x1b);
+    if menu_scroll && menu_scroll_esc {
+        MENU_SCROLL_ESC_GATE.store(true, Ordering::Release);
+    } else if !menu_scroll_esc {
+        MENU_SCROLL_ESC_GATE.store(false, Ordering::Release);
+    }
+    if menu_scroll && menu_scroll_esc {
         for index in [397, 426] {
-            if mouse::bound_vk_held(game_keys, buttons, b'R') {
-                current.insert(hashes[index], 1.0);
-            } else if let Ok(position) = current.0.binary_search_by_key(&hashes[index], |&(hash, _)| hash) {
-                current.0.remove(position);
-            }
+            current.insert(hashes[index], 1.0);
+        }
+        current.remove(hashes[394]);
+    } else if MENU_SCROLL_ESC_GATE.load(Ordering::Acquire) {
+        current.remove(hashes[394]);
+    }
+    if computer {
+        let cancel = mouse::bound_vk_held(game_keys, buttons, b'R');
+        for index in [397, 426] {
+            current.only(hashes[index], cancel);
         }
     }
     if couch_tv {
@@ -3044,9 +3103,13 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
         for index in indices { current.insert(hashes[index], 1.0); }
         current.insert(hashes[388], -(wheel.signum() as f32));
     }
-    if enabled && scene == Scene::Wardrobe && contexts.contains(&name_hash("InVehicle"))
-        && contexts.contains(&0xed4a_bc4c) && contexts.contains(&0xb0b2_2500) {
-        for (index, key) in [(429, b'W'), (430, b'S'), (431, b'A'), (432, b'D'), (376, b'A'), (377, b'D')] {
+    if paint_type || vehicle_shop || foot_shop {
+        for (index, key) in [(381, b'W'), (380, b'S'), (429, b'W'), (430, b'S')] {
+            if mouse::bound_vk_held(game_keys, 0, key) { current.insert(hashes[index], 1.0); }
+        }
+    }
+    if paint_type {
+        for (index, key) in [(431, b'A'), (432, b'D'), (376, b'A'), (377, b'D')] {
             if mouse::bound_vk_held(game_keys, 0, key) { current.insert(hashes[index], 1.0); }
         }
     }
@@ -3100,6 +3163,40 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
         if dx != 0.0 { current.insert(hashes[6], dx.clamp(-1.0, 1.0)); }
         if dy != 0.0 { current.insert(hashes[7], dy.clamp(-1.0, 1.0)); }
     }
+    static CUSTOMIZE_SPACE_GATE: Mutex<(bool, bool)> = Mutex::new((false, false));
+    if binocular {
+        let customize = larp_game::prompts::customize_subpage_active();
+        let space = mouse::bound_vk_held(game_keys, buttons, 0x20);
+        let space_allowed = if customize {
+            let mut gate = CUSTOMIZE_SPACE_GATE.lock().unwrap_or_else(|e| e.into_inner());
+            if !gate.0 {
+                gate.0 = true;
+                if space { gate.1 = true; }
+            }
+            if !space { gate.1 = false; }
+            space && !gate.1
+        } else {
+            let mut gate = CUSTOMIZE_SPACE_GATE.lock().unwrap_or_else(|e| e.into_inner());
+            *gate = (false, false);
+            false
+        };
+        let has_suppressor = larp_game::prompts::customize_suppressor_active();
+        let flashlight_pressed = if has_suppressor {
+            mouse::bound_vk_held(game_keys, buttons, b'G')
+        } else {
+            space_allowed
+        };
+        current.only(0x9352_939d, flashlight_pressed);
+        current.only(0xa5ec_10d8, mouse::bound_vk_held(game_keys, buttons, b'B'));
+        current.only(0xea42_2238, mouse::bound_vk_held(game_keys, buttons, b'X'));
+        current.only(0xff9d_2e42, space_allowed);
+    } else {
+        let mut gate = CUSTOMIZE_SPACE_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        *gate = (false, false);
+    }
+    if enabled && scene == Scene::Normal && contexts.contains(&0x9e5e_209e) {
+        current.only(hashes[103], mouse::bound_vk_held(game_keys, buttons, 0x20));
+    }
     if video_game_move && !video_game_cards {
         let aspect = mouse::captured_aspect();
         let x = (f32::from_bits(NEW_GAME_AIM_X.load(Ordering::Relaxed)) + dx * 0.10).clamp(-aspect, aspect);
@@ -3136,7 +3233,10 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
         }
         if left || right { current.insert(hashes[388], f32::from(right) - f32::from(left)); }
     }
-    if autopilot && mouse::bound_vk_held(game_keys, buttons, b'R') {
+    if enabled && wheel_active {
+        current.only(0xea42_2238, mouse::bound_vk_held(game_keys, buttons, b'X'));
+    }
+    if autopilot && mouse::bound_vk_held(game_keys, buttons, b'B') {
         current.insert(hashes[172], 1.0);
     } else if autopilot && mouse::bound_vk_held(game_keys, buttons, 0x08) {
         if let Ok(position) = current.0.binary_search_by_key(&hashes[172], |&(hash, _)| hash) { current.0.remove(position); }
@@ -3274,7 +3374,7 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
         current.also(hashes[428], held);
         if held { current.remove(hashes[425]); }
     }
-    if ammo_refill {
+    if foot_shop {
         let held = mouse::bound_vk_held(keys, buttons, b'G');
         current.only(hashes[427], held);
         if held {
@@ -3369,17 +3469,15 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
         }
     }
     let cutting = enabled && contexts.contains(&0x53b1_383e);
+    CUTTING_ACTIVE.store(cutting, Ordering::Release);
     larp_game::prompts::cutting_prompt(cutting);
     {
-        thread_local! {
-            static CUT_STATE: std::cell::RefCell<(bool, f32, Option<Instant>)> = const { std::cell::RefCell::new((false, 0.0, None)) };
-        }
-        let level = CUT_STATE.with(|state| {
-            let mut state = state.borrow_mut();
-            if !cutting {
-                *state = (false, 0.0, None);
-                return 0.0;
-            }
+        static CUT_STATE: Mutex<(bool, f32, Option<Instant>)> = Mutex::new((false, 0.0, None));
+        let mut state = CUT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let level = if !cutting {
+            *state = (false, 0.0, None);
+            0.0
+        } else {
             let elapsed = state.2.map_or(0.0, |prev| frame_now.saturating_duration_since(prev).as_secs_f32());
             state.2 = Some(frame_now);
             let held = buttons & mouse::MB_LEFT != 0;
@@ -3387,7 +3485,9 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
             if held && !state.0 { state.1 = (state.1 + 0.1).min(1.0); }
             state.0 = held;
             state.1
-        });
+        };
+        drop(state);
+        CUTTING_LEVEL.store(level.to_bits(), Ordering::Release);
         if cutting {
             let cancel = f32::from(mouse::bound_vk_held(keys, buttons, b'R'));
             for hash in [0x3085_88e6, 0x8e90_c7bb, 0xe909_4ba0, 0x156f_7119, 0xb283_18c0] {

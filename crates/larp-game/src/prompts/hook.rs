@@ -287,13 +287,10 @@ pub unsafe fn install(
     let slot = offsets.movie_address_builder.0;
     // SAFETY: no title thread runs, per the caller.
     let build_address = unsafe { image.read_pointer(slot) }?;
-    let builder_offset = build_address
+    let hook_movie_builder = build_address
         .checked_sub(image.base())
         .and_then(|offset| u32::try_from(offset).ok())
-        .ok_or(Refused::NotATitlePointer)?;
-    if image.code_address(builder_offset).is_err() {
-        return Err(Refused::NotATitlePointer);
-    }
+        .is_some_and(|offset| image.code_address(offset).is_ok());
     let actions = if super::actions::configured() {
         // SAFETY: this is a checked pointer slot of the identified image before title threads start.
         let resolver = unsafe { image.read_pointer(offsets.input_resolver.0) }?;
@@ -310,6 +307,9 @@ pub unsafe fn install(
         } })
     } else { None };
     let action_hook = actions.is_some();
+    if !hook_movie_builder && !action_hook {
+        return Err(Refused::NotATitlePointer);
+    }
     // SAFETY: both addresses are code of the build the offsets belong to,
     // checked to lie in its code sections, and the types are those
     // functions' arguments.
@@ -324,15 +324,19 @@ pub unsafe fn install(
     CHOICE
         .set(Choice { styles, pick })
         .map_err(|_| Refused::AlreadyPlaced)?;
-    let hook: BuildAddress = movie_address;
-    // SAFETY: no title thread runs, per the caller.
-    unsafe { image.write_pointer(slot, hook as usize) }?;
+    if hook_movie_builder {
+        let hook: BuildAddress = movie_address;
+        // SAFETY: no title thread runs, per the caller.
+        unsafe { image.write_pointer(slot, hook as usize) }?;
+    }
     if action_hook {
         let hook: ResolveInput = resolve_input;
         // SAFETY: the same startup-only vtable update as the movie hook.
         if let Err(error) = unsafe { image.write_pointer(offsets.input_resolver.0, hook as usize) } {
-            // SAFETY: no title thread has started, so the first slot can be restored before returning the failure.
-            unsafe { image.write_pointer(slot, build_address) }?;
+            if hook_movie_builder {
+                // SAFETY: no title thread has started, so the first slot can be restored before returning the failure.
+                unsafe { image.write_pointer(slot, build_address) }?;
+            }
             return Err(error.into());
         }
         tracing::info!("prompts: action-specific keyboard icon resolver installed; original controller icons retained");
@@ -431,7 +435,13 @@ extern "system" fn resolve_input(this: *mut c_void, token: *const c_char, length
     let meditation = super::actions::meditation_original_icons(original_ids);
     // SAFETY: the UI caller supplies `length` readable token bytes.
     let arcade_explicit = !token.is_null() && length <= TEXT_BUFFER_BYTES
-        && matches!(unsafe { std::slice::from_raw_parts(token.cast::<u8>(), length) }, b"INPUT_MINIGAME_ARCADE_SURVIVOR_SPRINT" | b"INPUT_MINIGAME_ARCADE_TWINSHOOTER_POWER" | b"INPUT_MINIGAME_ARCADE_TWINSHOOTER_RELOAD");
+        && matches!(
+            unsafe { std::slice::from_raw_parts(token.cast::<u8>(), length) },
+            b"INPUT_MINIGAME_ARCADE_SURVIVOR_SPRINT"
+                | b"INPUT_MINIGAME_ARCADE_SURVIVOR_MEDKIT"
+                | b"INPUT_MINIGAME_ARCADE_TWINSHOOTER_POWER"
+                | b"INPUT_MINIGAME_ARCADE_TWINSHOOTER_RELOAD"
+        );
     // SAFETY: the UI caller supplies `length` readable token bytes.
     let twin_look = super::actions::video_game_twin_active() && !token.is_null() && length == b"INPUTGROUP_LOOK".len()
         && unsafe { std::slice::from_raw_parts(token.cast::<u8>(), length) } == b"INPUTGROUP_LOOK";
@@ -808,8 +818,31 @@ fn served(memory: &InMemory) -> Option<Vec<(Option<Style>, &'static [u8])>> {
 /// own icon classes show the look picked now (the title's Xbox pictures
 /// when the look picked was not drawn).
 fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
-    let Some(copies) = served(memory) else {
-        return;
+    let copies = match served(memory) {
+        Some(copies) => copies,
+        None => {
+            // After a mid-game mod hot-reload, `Request::HandedOver` ran in an
+            // earlier DLL revision so this revision's `KEPT.stored` is empty.
+            // Redraw the icon movie on demand when a minigame / TV game / UI
+            // loads it by name, remembering non-icon movies so they are checked
+            // at most once.
+            static NON_ICON: OnceLock<Mutex<std::collections::HashSet<(usize, usize)>>> =
+                OnceLock::new();
+            let non_icon = NON_ICON.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+            let key = (memory.address, memory.len);
+            if non_icon.lock().unwrap_or_else(PoisonError::into_inner).contains(&key) {
+                return;
+            }
+            // SAFETY: `memory` names the title's live in-memory movie buffer for this load.
+            unsafe { keep(memory) };
+            match served(memory) {
+                Some(copies) => copies,
+                None => {
+                    non_icon.lock().unwrap_or_else(PoisonError::into_inner).insert(key);
+                    return;
+                }
+            }
+        }
     };
     let picked = pick();
     let Some(&(style, movie)) = copies
@@ -1040,7 +1073,30 @@ unsafe extern "system" fn class_lookup(vm: usize, domain: usize, out: *mut u32, 
         // SAFETY: the lookup just wrote the output value.
         if unsafe { holds_object(out) } { return; }
     }
-    if pick() == Some(Style::KeyCaps) && super::actions::vehicle_shop_active() {
+    if pick() == Some(Style::KeyCaps) {
+        let tab_replacement: Option<&[u8]> = match asked {
+            Some(
+                b"platform_xbsx.input_icons.Main_Button_34"
+                | b"platform_live.input_icons.Main_Button_34"
+                | b"larp_live.input_icons.Main_Button_34"
+            ) => Some(b"platform_xbsx.input_icons.Main_Button_1105"),
+            Some(
+                b"platform_xbsx.input_icons.Main_Button_36"
+                | b"platform_live.input_icons.Main_Button_36"
+                | b"larp_live.input_icons.Main_Button_36"
+            ) => Some(b"platform_xbsx.input_icons.Main_Button_1093"),
+            _ => None,
+        };
+        if let Some(icon) = tab_replacement {
+            // SAFETY: the original lookup accepts this static class name and the caller's output.
+            unsafe { original(vm, domain, out, icon.as_ptr(), icon.len() as u32) };
+            // SAFETY: the lookup just wrote the output value.
+            if unsafe { holds_object(out) } { return; }
+        }
+    }
+    if pick() == Some(Style::KeyCaps)
+        && (super::actions::vehicle_shop_active() || super::actions::pause_or_map_active())
+    {
         let replacement: Option<&[u8]> = match asked {
             Some(
                 b"platform_xbsx.input_icons.Main_Button_10000"
@@ -1051,17 +1107,11 @@ unsafe extern "system" fn class_lookup(vm: usize, domain: usize, out: *mut u32, 
                 b"platform_xbsx.input_icons.Main_Button_1057"
                 | b"platform_live.input_icons.Main_Button_1057"
                 | b"larp_live.input_icons.Main_Button_1057"
-                | b"platform_xbsx.input_icons.Main_Button_34"
-                | b"platform_live.input_icons.Main_Button_34"
-                | b"larp_live.input_icons.Main_Button_34"
             ) => Some(b"platform_xbsx.input_icons.Main_Button_1105"),
             Some(
                 b"platform_xbsx.input_icons.Main_Button_1058"
                 | b"platform_live.input_icons.Main_Button_1058"
                 | b"larp_live.input_icons.Main_Button_1058"
-                | b"platform_xbsx.input_icons.Main_Button_36"
-                | b"platform_live.input_icons.Main_Button_36"
-                | b"larp_live.input_icons.Main_Button_36"
             ) => Some(b"platform_xbsx.input_icons.Main_Button_1093"),
             _ => None,
         };

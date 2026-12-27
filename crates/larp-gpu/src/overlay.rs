@@ -302,6 +302,97 @@ pub fn hide_pointer() {
     take_away(Place::Pointer);
 }
 
+/// Rasterized bottom-right minigame hint or aiming pointer surface for
+/// external mod renderers that cannot hook the host's D3D12 present loop.
+pub struct ExternalSurface {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<[u8; 4]>,
+}
+
+/// Returns the active hint panel's monotonic version (0 when hidden).
+pub fn hint_version() -> u64 {
+    let slot = &SLOTS[Place::Hint as usize];
+    if slot.hidden() {
+        return 0;
+    }
+    slot.panel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(0, |shown| shown.number)
+}
+
+/// Rasterizes the active bottom-right minigame hint panel for a client window
+/// of `width` x `height` pixels.
+pub fn snapshot_hint(width: u32, height: u32) -> Option<ExternalSurface> {
+    let slot = &SLOTS[Place::Hint as usize];
+    if slot.hidden() || width == 0 || height == 0 {
+        return None;
+    }
+    let content = slot
+        .panel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()?
+        .content
+        .clone();
+    let Content::Panel(panel) = &*content else {
+        return None;
+    };
+    let scale = (height as f32 / 1440.0).clamp(0.5, 2.0);
+    let strength = panels::text_opacity();
+    let (pic, inset) = copy::draw_shaded(
+        panel,
+        (width, height),
+        scale,
+        use_system_font(larp_core::i18n::language()),
+        strength,
+    )?;
+    let rgba = pic.rgba?;
+    let (x, y) = hint_at(
+        (pic.width, pic.height),
+        (width, height),
+        inset,
+        HINT_LIFT.load(Ordering::Relaxed),
+    );
+    Some(ExternalSurface {
+        x: x as i32,
+        y: y as i32,
+        width: pic.width,
+        height: pic.height,
+        rgba,
+    })
+}
+
+/// Returns the active minigame aiming pointer position key, or `None` when hidden.
+pub fn pointer_key() -> Option<u64> {
+    if SLOTS[Place::Pointer as usize].hidden() {
+        return None;
+    }
+    Some(POINTER.load(Ordering::Relaxed))
+}
+
+/// Rasterizes the active minigame aiming pointer for a client window of
+/// `width` x `height` pixels.
+pub fn snapshot_pointer(width: u32, height: u32) -> Option<ExternalSurface> {
+    let at = pointer_key()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let (pw, ph, rgba) = pointer(width, height)?;
+    let (x, y) = pointer_at((pw, ph), (width, height), (1, 1), at);
+    Some(ExternalSurface {
+        x: x as i32,
+        y: y as i32,
+        width: pw,
+        height: ph,
+        rgba,
+    })
+}
+
 /// The upper left corner of the pointer's picture of `w` x `h` pixels on an
 /// output that `squeeze` ([`squeeze_of`]) fits to its window, wholly on it.
 fn pointer_at((w, h): (u32, u32), (width, height): (u32, u32), squeeze: (u32, u32), at: u64) -> (u32, u32) {
