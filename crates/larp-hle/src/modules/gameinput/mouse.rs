@@ -5242,19 +5242,19 @@ pub fn raw_thread_wanted() -> bool {
 /// hook is in and [`raw_thread_wanted`]).
 pub fn start_raw_thread() {
     #[cfg(windows)]
-    raw_thread::start(None);
+    raw_thread::start();
 }
 
-/// Starts the mod's Raw Input receiver with handoff from Tequila's legacy receiver.
-#[cfg(windows)]
-pub fn start_tequila_raw_thread(hwnd: windows_sys::Win32::Foundation::HWND) {
-    raw_thread::start(Some(hwnd as usize));
+/// Re-asserts raw mouse registration on the active raw-input thread's window.
+pub fn reassert_raw_thread() {
+    #[cfg(windows)]
+    raw_thread::reassert();
 }
 
-/// Signals this revision's Tequila receiver to stop on its next timer tick.
-#[cfg(windows)]
-pub fn stop_tequila_raw_thread() {
-    raw_thread::stop_tequila();
+/// Stops the raw-input thread cleanly (used on live mod DLL hot-reload teardown).
+pub fn stop_raw_thread() {
+    #[cfg(windows)]
+    raw_thread::stop();
 }
 
 /// Whether the raw-input thread holds the mouse's raw input now.

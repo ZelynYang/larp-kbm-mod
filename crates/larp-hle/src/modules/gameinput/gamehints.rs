@@ -17,7 +17,7 @@ impl Keys {
     }
 
     /// Rows of an output 1440 high that the title's own help takes in the corner.
-    fn lift(self) -> u32 { if self == Keys::ArcadeExit { 0 } else { 150 } }
+    fn lift(self) -> u32 { if self == Keys::ArcadeExit { 44 } else { 194 } }
 
     fn panel(self) -> Panel {
         let rows = self.rows();

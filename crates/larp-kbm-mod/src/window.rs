@@ -27,7 +27,13 @@ static HOST_F10_OPEN: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static RECAPTURE_PENDING: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
-pub(super) const RESUME_GAME_MOUSE: u32 = wm::WM_APP + 0x4b;
+pub(crate) const RESUME_GAME_MOUSE: u32 = wm::WM_APP + 0x4b;
+
+/// Whether the host launcher's F10 overlay is currently open.
+#[cfg(windows)]
+pub fn host_f10_open() -> bool {
+    HOST_F10_OPEN.load(Ordering::Acquire)
+}
 
 /// Returns whether `msg` is a mouse/cursor message that should not fall through
 /// to the host launcher's older `mnk::window_message` handler.
@@ -44,14 +50,11 @@ pub fn is_mouse_message(msg: u32) -> bool {
 /// Polls for the game window and subclasses it (re-subclassing if recreated).
 #[cfg(windows)]
 pub fn watch_loop() {
-    let tequila = std::env::current_exe().ok().is_some_and(|exe| {
-        exe.file_name().is_some_and(|name| name.eq_ignore_ascii_case("tequila.exe"))
-    });
     while !STOP_WATCH.load(Ordering::Acquire) {
         if SUBCLASSED_HWND.load(Ordering::Acquire) == 0
-            && let Some(hwnd) = find_game_window(tequila)
+            && let Some(hwnd) = find_game_window()
         {
-            install_subclass(hwnd, tequila);
+            install_subclass(hwnd);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -60,22 +63,19 @@ pub fn watch_loop() {
 /// Stops the window watcher and restores the original `WNDPROC`.
 #[cfg(windows)]
 pub fn shutdown() {
-    crate::ui::close();
     STOP_WATCH.store(true, Ordering::Release);
-    larp_hle::modules::gameinput::mouse::stop_tequila_raw_thread();
     HOST_F10_OPEN.store(false, Ordering::Release);
     RECAPTURE_PENDING.store(false, Ordering::Relaxed);
     let hwnd = SUBCLASSED_HWND.swap(0, Ordering::AcqRel) as HWND;
     let orig = ORIGINAL_WNDPROC.swap(0, Ordering::AcqRel);
     if !hwnd.is_null() && orig != 0 {
-        larp_hle::modules::gameinput::mouse::set_capture(hwnd, false);
         // SAFETY: restoring the previous window procedure on live teardown.
         let _ = unsafe { wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, orig) };
     }
 }
 
 #[cfg(windows)]
-fn install_subclass(hwnd: HWND, tequila: bool) {
+fn install_subclass(hwnd: HWND) {
     let target = hwnd as usize;
     if SUBCLASSED_HWND.load(Ordering::Acquire) == target {
         return;
@@ -95,11 +95,16 @@ fn install_subclass(hwnd: HWND, tequila: bool) {
         ORIGINAL_WNDPROC.store(0, Ordering::Release);
     } else {
         ORIGINAL_WNDPROC.store(prev, Ordering::Release);
-        eprintln!("[larp-kbm-mod] subclassed game window {target:#x}");
-        use larp_hle::modules::gameinput::mouse;
-        if tequila && mouse::mnk_enabled() {
-            mouse::start_tequila_raw_thread(hwnd);
+        // If the game window is already focused (e.g. after a live DLL hot-reload),
+        // capture the mouse immediately so raw-input and stick minigames work
+        // without requiring an extra click first.
+        // SAFETY: querying foreground window handle.
+        if unsafe { wm::GetForegroundWindow() } == hwnd && !HOST_F10_OPEN.load(Ordering::Acquire) {
+            let _ = larp_hle::modules::gameinput::mouse::set_capture(hwnd, true);
+            larp_hle::modules::gameinput::mouse::reassert_raw_thread();
         }
+        crate::hints_overlay::ensure_started(hwnd);
+        eprintln!("[larp-kbm-mod] subclassed game window {target:#x}");
     }
 }
 
@@ -111,7 +116,7 @@ unsafe extern "system" fn mod_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     let orig = ORIGINAL_WNDPROC.load(Ordering::Acquire);
-    if matches!(msg, wm::WM_KEYDOWN | wm::WM_KEYUP) && wparam == 0x77
+    if matches!(msg, wm::WM_KEYDOWN | wm::WM_KEYUP) && wparam == 0x74
         && !HOST_F10_OPEN.load(Ordering::Acquire)
     {
         if msg == wm::WM_KEYUP {
@@ -146,6 +151,20 @@ unsafe extern "system" fn mod_wndproc(
         }
     }
 
+    // Never let `mouse::handle_window_message` swallow F8 (used by host/mods
+    // such as the keybindings / trainer menu).
+    if matches!(msg, wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN | wm::WM_KEYUP | wm::WM_SYSKEYUP)
+        && (wparam & 0xFFFF) == 0x77
+    {
+        if orig != 0 {
+            // SAFETY: forwarding F8 directly to the original window procedure.
+            let prev_proc: wm::WNDPROC = unsafe { std::mem::transmute(orig) };
+            return unsafe { wm::CallWindowProcW(prev_proc, hwnd, msg, wparam, lparam) };
+        }
+        // SAFETY: fallback default window procedure.
+        return unsafe { wm::DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+
     // While the host's native F10 overlay is open, bypass our mouse-capture
     // handler so clicks inside Tequila's F10 menu never recapture the cursor or
     // get swallowed (especially after a live DLL hot-reload where this revision's
@@ -178,7 +197,9 @@ unsafe extern "system" fn mod_wndproc(
                 larp_hle::modules::gameinput::mouse::set_capture(hwnd, true);
             }
         }
-        if msg == RESUME_GAME_MOUSE { return true; }
+        if msg == RESUME_GAME_MOUSE {
+            return true;
+        }
         larp_hle::modules::gameinput::mouse::handle_window_message(hwnd, msg, wparam, lparam)
     })
     .unwrap_or(false);
@@ -197,19 +218,22 @@ unsafe extern "system" fn mod_wndproc(
     if orig != 0 {
         // SAFETY: forwarding non-mouse messages to the original window procedure.
         let prev_proc: wm::WNDPROC = unsafe { std::mem::transmute(orig) };
-        return unsafe { wm::CallWindowProcW(prev_proc, hwnd, msg, wparam, lparam) };
+        let res = unsafe { wm::CallWindowProcW(prev_proc, hwnd, msg, wparam, lparam) };
+        if matches!(msg, wm::WM_ACTIVATE | wm::WM_SETFOCUS) {
+            larp_hle::modules::gameinput::mouse::reassert_raw_thread();
+        }
+        return res;
     }
     // SAFETY: fallback default window procedure.
     unsafe { wm::DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
 #[cfg(windows)]
-fn find_game_window(require_host_hook: bool) -> Option<HWND> {
+fn find_game_window() -> Option<HWND> {
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
     struct Search {
         pid: u32,
-        require_host_hook: bool,
         marked: Option<HWND>,
         fallback: Option<HWND>,
     }
@@ -232,20 +256,10 @@ fn find_game_window(require_host_hook: bool) -> Option<HWND> {
             b'l' as u16, b'a' as u16, b'r' as u16, b'p' as u16, b'.' as u16, b'w' as u16,
             b'n' as u16, b'd' as u16, b'p' as u16, b'r' as u16, b'o' as u16, b'c' as u16, 0,
         ];
-        // SAFETY: valid NUL-terminated property name and a live window in this process.
-        let original = unsafe { wm::GetPropW(hwnd, PROP_LARP_WNDPROC.as_ptr()) };
-        if !original.is_null() {
-            // The host publishes the original title procedure before replacing it.
-            // SAFETY: querying the procedure of the same live window.
-            let current = unsafe { wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC) };
-            if current != 0 && current != original as isize {
-                search.marked = Some(hwnd);
-                return 0;
-            }
-            return 1;
-        }
-        if search.require_host_hook {
-            return 1;
+        // SAFETY: valid NUL-terminated UTF-16 property name.
+        if !unsafe { wm::GetPropW(hwnd, PROP_LARP_WNDPROC.as_ptr()) }.is_null() {
+            search.marked = Some(hwnd);
+            return 0;
         }
         let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         // SAFETY: valid RECT pointer.
@@ -270,7 +284,7 @@ fn find_game_window(require_host_hook: bool) -> Option<HWND> {
 
     // SAFETY: trivial query of current PID.
     let pid = unsafe { GetCurrentProcessId() };
-    let mut search = Search { pid, require_host_hook, marked: None, fallback: None };
+    let mut search = Search { pid, marked: None, fallback: None };
     // SAFETY: `enum_cb` only mutates `search` synchronously while `EnumWindows` runs.
     let _ = unsafe { wm::EnumWindows(Some(enum_cb), (&mut search as *mut Search) as LPARAM) };
     search.marked.or(search.fallback)

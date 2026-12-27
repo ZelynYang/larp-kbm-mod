@@ -59,9 +59,35 @@ pub fn context_interaction_prompts(talk: bool, dance: bool) {
 }
 
 static BINOCULAR_MOUSE: AtomicBool = AtomicBool::new(false);
+static CUSTOMIZE_SUBPAGE: AtomicBool = AtomicBool::new(false);
+static CUSTOMIZE_SUPPRESSOR_CTRL: AtomicBool = AtomicBool::new(false);
+static CUSTOMIZE_SUPPRESSOR_PROMPT: AtomicBool = AtomicBool::new(false);
 
 /// Selects the unpressed mouse icon in the binocular selection hint.
-pub fn binocular_mouse_prompt(active: bool) { BINOCULAR_MOUSE.store(active, Ordering::Release); }
+pub fn binocular_mouse_prompt(active: bool) {
+    BINOCULAR_MOUSE.store(active, Ordering::Release);
+    if !active {
+        CUSTOMIZE_SUBPAGE.store(false, Ordering::Release);
+        CUSTOMIZE_SUPPRESSOR_CTRL.store(false, Ordering::Release);
+        CUSTOMIZE_SUPPRESSOR_PROMPT.store(false, Ordering::Release);
+    }
+}
+
+/// Whether the weapon/equipment customize sub-page inside `0x632d_f0af` is active.
+pub fn customize_subpage_active() -> bool {
+    CUSTOMIZE_SUBPAGE.load(Ordering::Acquire)
+}
+
+/// Records whether the suppressor control (`0xff9d_2e42`) is active in the customize sub-page.
+pub fn customize_suppressor_prompt(active: bool) {
+    CUSTOMIZE_SUPPRESSOR_CTRL.store(active, Ordering::Release);
+}
+
+/// Whether suppressor toggle is active alongside flashlight in the customize sub-page.
+pub fn customize_suppressor_active() -> bool {
+    CUSTOMIZE_SUPPRESSOR_CTRL.load(Ordering::Acquire)
+        || CUSTOMIZE_SUPPRESSOR_PROMPT.load(Ordering::Acquire)
+}
 
 pub(super) fn binocular_mouse_active() -> bool {
     BINOCULAR_MOUSE.load(Ordering::Acquire) && READY.load(Ordering::Acquire)
@@ -193,6 +219,7 @@ static PHONE_QE: AtomicBool = AtomicBool::new(false);
 static PHONE_AMOUNT: AtomicBool = AtomicBool::new(false);
 static SHOP_RETURN: AtomicBool = AtomicBool::new(false);
 static SHOP_UNLOAD: AtomicBool = AtomicBool::new(false);
+static AUTOPILOT: AtomicBool = AtomicBool::new(false);
 static WITHDRAW: AtomicBool = AtomicBool::new(false);
 static ATM: AtomicBool = AtomicBool::new(false);
 static MAP_MENU: AtomicBool = AtomicBool::new(false);
@@ -208,6 +235,10 @@ static PAUSE_SCROLL_SEEN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 fn pause_now_ms() -> u64 {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+pub(super) fn pause_or_map_active() -> bool {
+    PAUSE_MENU_ACTIVE.load(Ordering::Acquire) || MAP_MENU.load(Ordering::Acquire)
 }
 
 pub fn pause_menu_context(active: bool) {
@@ -335,6 +366,7 @@ pub fn phone_qe_prompt(active: bool) { PHONE_QE.store(active, Ordering::Release)
 pub fn phone_amount_prompt(active: bool) { PHONE_AMOUNT.store(active, Ordering::Release); }
 pub fn shop_return_prompt(active: bool) { SHOP_RETURN.store(active, Ordering::Release); }
 pub fn shop_unload_prompt(active: bool) { SHOP_UNLOAD.store(active, Ordering::Release); }
+pub fn autopilot_prompt(active: bool) { AUTOPILOT.store(active, Ordering::Release); }
 pub fn withdraw_prompt(active: bool) { WITHDRAW.store(active, Ordering::Release); }
 /// Selects keyboard and mouse prompts for the ATM interface.
 pub fn atm_prompt(active: bool) { ATM.store(active, Ordering::Release); }
@@ -726,8 +758,27 @@ pub(super) fn input_icons(token: &[u8], mut group: impl FnMut(&[u8]) -> Option<V
         && matches!(token, b"INPUTHC_0xe9094ba0" | b"INPUT_MINIGAME_QUIT") { Some(u32::from(b'R')) }
     else { None };
     if let Some(key) = interaction_key && DRAWN.get()?.contains(&key) { return Some(vec![FIRST_ICON + key]); }
-    if binocular_mouse_active() && token == b"INPUTGROUP_HUD_QUICK_SELECT_RSTICK_ANALOG_ALL"
-        && DRAWN.get()?.contains(&MOUSE_MOVE) { return Some(vec![FIRST_ICON + MOUSE_MOVE]); }
+    if binocular_mouse_active() {
+        if token == b"INPUTHC_0x9b995ae2" {
+            CUSTOMIZE_SUBPAGE.store(false, Ordering::Release);
+            CUSTOMIZE_SUPPRESSOR_PROMPT.store(false, Ordering::Release);
+        } else if matches!(token, b"INPUTHC_0xa5ec10d8" | b"INPUTHC_0x9352939d" | b"INPUTHC_0xff9d2e42") {
+            CUSTOMIZE_SUBPAGE.store(true, Ordering::Release);
+            if token == b"INPUTHC_0xff9d2e42" {
+                CUSTOMIZE_SUPPRESSOR_PROMPT.store(true, Ordering::Release);
+            }
+        }
+        if token == b"INPUTGROUP_HUD_QUICK_SELECT_RSTICK_ANALOG_ALL"
+            && DRAWN.get()?.contains(&MOUSE_MOVE) { return Some(vec![FIRST_ICON + MOUSE_MOVE]); }
+        let key = match token {
+            b"INPUTHC_0x9352939d" => Some(if customize_suppressor_active() { u32::from(b'G') } else { 0x20 }),
+            b"INPUTHC_0xff9d2e42" => Some(0x20),
+            b"INPUTHC_0xa5ec10d8" => Some(u32::from(b'B')),
+            b"INPUTHC_0xea422238" => Some(u32::from(b'X')),
+            _ => None,
+        };
+        if let Some(key) = key && DRAWN.get()?.contains(&key) { return Some(vec![FIRST_ICON + key]); }
+    }
     let shop_key = if (AMMO_REFILL.load(Ordering::Acquire) || FOOT_SHOP_HINTS.load(Ordering::Acquire))
         && matches!(token, b"INPUTHC_0xfbd7b3e6" | b"INPUT_GAME_MENU_OPTION") { Some(u32::from(b'G')) }
     else if OUTFIT_SAVE.load(Ordering::Acquire)
@@ -778,8 +829,6 @@ pub(super) fn input_icons(token: &[u8], mut group: impl FnMut(&[u8]) -> Option<V
     }
     if VEHICLE_SHOP.load(Ordering::Acquire) {
         let key = match token {
-            b"INPUT_GAME_MENU_TAB_LEFT" | b"INPUTHC_0xcbd5b26e" => Some(u32::from(b'Q')),
-            b"INPUT_GAME_MENU_TAB_RIGHT" | b"INPUTHC_0x110ad1d2" => Some(u32::from(b'E')),
             b"INPUT_GAME_MENU_ACCEPT" | b"INPUTHC_0x43dbf61f" => Some(0x20),
             b"INPUT_GAME_MENU_CANCEL" | b"INPUTHC_0x308588e6"
             | b"INPUT_FRONTEND_CANCEL" | b"INPUTHC_0x156f7119" => Some(u32::from(b'R')),
@@ -878,7 +927,26 @@ pub(super) fn input_icons(token: &[u8], mut group: impl FnMut(&[u8]) -> Option<V
         if matches!(token, b"INPUTHC_0xcbd5b26e,INPUTHC_0x110ad1d2" | b"INPUTHC_0x110ad1d2,INPUTHC_0xcbd5b26e") && DRAWN.get()?.contains(&u32::from(b'Q')) && DRAWN.get()?.contains(&u32::from(b'E')) { return Some(vec![FIRST_ICON + u32::from(b'Q'), FIRST_ICON + u32::from(b'E')]); }
         if matches!(token, b"INPUTHC_0xad7fcc5b,INPUTHC_0x65f9ec5b" | b"INPUTHC_0x65f9ec5b,INPUTHC_0xad7fcc5b") && DRAWN.get()?.contains(&u32::from(b'A')) && DRAWN.get()?.contains(&u32::from(b'D')) { return Some(vec![FIRST_ICON + u32::from(b'A'), FIRST_ICON + u32::from(b'D')]); }
     }
-    if MAP_MENU.load(Ordering::Acquire) && matches!(token, b"INPUTHC_0xe4fbd04e" | b"INPUT_523") && DRAWN.get()?.contains(&0x20) { return Some(vec![FIRST_ICON + 0x20]); }
+    if matches!(token, b"INPUT_FRONTEND_LB" | b"INPUT_FRONTEND_RB")
+        || PAUSE_MENU_ACTIVE.load(Ordering::Acquire)
+        || MAP_MENU.load(Ordering::Acquire)
+        || VEHICLE_SHOP.load(Ordering::Acquire)
+    {
+        let native_tab = match token {
+            b"INPUT_GAME_MENU_TAB_LEFT" | b"INPUTHC_0xcbd5b26e" | b"INPUT_FRONTEND_LB" => Some(34),
+            b"INPUT_GAME_MENU_TAB_RIGHT" | b"INPUTHC_0x110ad1d2" | b"INPUT_FRONTEND_RB" => Some(36),
+            _ => None,
+        };
+        if let Some(id) = native_tab {
+            return Some(vec![id]);
+        }
+    }
+    if (matches!(token, b"INPUTHC_0xe4fbd04e" | b"INPUT_523")
+        || token_actions(token, &mut group).as_deref() == Some(&[0xe4fb_d04e]))
+        && DRAWN.get()?.contains(&0x20)
+    {
+        return Some(vec![FIRST_ICON + 0x20]);
+    }
     if MAP_MENU.load(Ordering::Acquire) && matches!(token, b"INPUT_MAP_MENU_RIGHT" | b"INPUTHC_0x4ce9b3cb" | b"INPUT_522") && DRAWN.get()?.contains(&u32::from(b'D')) { return Some(vec![FIRST_ICON + u32::from(b'D')]); }
     if SHOP_RETURN.load(Ordering::Acquire) {
         let key = match token {
@@ -889,6 +957,8 @@ pub(super) fn input_icons(token: &[u8], mut group: impl FnMut(&[u8]) -> Option<V
         if let Some(key) = key && DRAWN.get()?.contains(&u32::from(key)) { return Some(vec![FIRST_ICON + u32::from(key)]); }
     }
     if SHOP_UNLOAD.load(Ordering::Acquire) && matches!(token, b"INPUT_GAME_MENU_EXTRA_OPTION" | b"INPUTHC_0xd596cfb0") && DRAWN.get()?.contains(&u32::from(b'E')) { return Some(vec![FIRST_ICON + u32::from(b'E')]); }
+    if AUTOPILOT.load(Ordering::Acquire) && (token == b"INPUTHC_0x3d028483" || token_actions(token, &mut group).as_deref() == Some(&[0x3d02_8483])) && DRAWN.get()?.contains(&u32::from(b'B')) { return Some(vec![FIRST_ICON + u32::from(b'B')]); }
+    if (token == b"INPUTHC_0xea422238" || token_actions(token, &mut group).as_deref() == Some(&[0xea42_2238])) && DRAWN.get()?.contains(&u32::from(b'X')) { return Some(vec![FIRST_ICON + u32::from(b'X')]); }
     if SHOP_RETURN.load(Ordering::Acquire) && matches!(token, b"INPUT_GAME_MENU_ACCEPT" | b"INPUTHC_0x43dbf61f") && DRAWN.get()?.contains(&u32::from(b'F')) { return Some(vec![FIRST_ICON + u32::from(b'F')]); }
     if SHOP_RETURN.load(Ordering::Acquire) && matches!(token, b"INPUT_GAME_MENU_CANCEL" | b"INPUTHC_0x308588e6" | b"INPUT_FRONTEND_CANCEL" | b"INPUTHC_0x156f7119") && DRAWN.get()?.contains(&u32::from(b'R')) { return Some(vec![FIRST_ICON + u32::from(b'R')]); }
     if PHONE_AMOUNT.load(Ordering::Acquire) {
@@ -960,17 +1030,27 @@ pub(super) fn input_icons(token: &[u8], mut group: impl FnMut(&[u8]) -> Option<V
     if FOCUS_MOUSE.load(Ordering::Acquire) && matches!(token, b"INPUTHC_0xa09d7e9b" | b"INPUTHC_0xf2b5002a") && DRAWN.get()?.contains(&0x1001) {
         return Some(vec![FIRST_ICON + 0x1001]);
     }
-    if COMPUTER_MOVE.load(Ordering::Acquire)
-        && matches!(token, b"INPUTHC_0xf431d57a,INPUTHC_0x226eb1ef" | b"INPUTHC_0x226eb1ef,INPUTHC_0xf431d57a")
-        && drawn.contains(&MOVE_CLUSTER)
-    {
-        return Some(vec![FIRST_ICON + MOVE_CLUSTER]);
+    if COMPUTER_MOVE.load(Ordering::Acquire) {
+        if matches!(token, b"INPUTHC_0xf431d57a,INPUTHC_0x226eb1ef" | b"INPUTHC_0x226eb1ef,INPUTHC_0xf431d57a")
+            && drawn.contains(&MOVE_CLUSTER)
+        {
+            return Some(vec![FIRST_ICON + MOVE_CLUSTER]);
+        }
+        if matches!(
+            token,
+            b"INPUT_GAME_MENU_CANCEL"
+                | b"INPUTHC_0x308588e6"
+                | b"INPUT_FRONTEND_CANCEL"
+                | b"INPUTHC_0x156f7119"
+        ) && drawn.contains(&u32::from(b'R'))
+        {
+            return Some(vec![FIRST_ICON + u32::from(b'R')]);
+        }
     }
     if VEHICLE_ARM.load(Ordering::Acquire) && token == b"INPUTHC_0x231477f0" && drawn.contains(&SCROLL_ICON) {
         return Some(vec![FIRST_ICON + SCROLL_ICON]);
     }
-    if VIEW_MENU.load(Ordering::Acquire)
-        && matches!(token, b"INPUT_INSPECT_ZOOM" | b"INPUTHC_0x53296b75" | b"INPUT_114")
+    if matches!(token, b"INPUT_INSPECT_ZOOM" | b"INPUTHC_0x53296b75" | b"INPUT_114")
         && drawn.contains(&MOUSE_LEFT)
     {
         return Some(vec![FIRST_ICON + MOUSE_LEFT]);
@@ -1007,7 +1087,7 @@ pub(super) fn input_icons(token: &[u8], mut group: impl FnMut(&[u8]) -> Option<V
         };
         if let Some(key) = key && drawn.contains(&key) { return Some(vec![FIRST_ICON + key]); }
     }
-    if (MENU_SCROLL.load(Ordering::Acquire) || VIEW_MENU.load(Ordering::Acquire))
+    if VIEW_MENU.load(Ordering::Acquire)
         && matches!(token, b"INPUTHC_0x308588e6" | b"INPUT_GAME_MENU_CANCEL")
         && drawn.contains(&u32::from(b'R'))
     {

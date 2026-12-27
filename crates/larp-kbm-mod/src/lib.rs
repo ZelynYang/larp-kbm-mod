@@ -7,7 +7,9 @@
 //!
 //! Set `LARP_KBM_MOD=0` to disable this mod without removing the DLL.
 
+pub mod hints_overlay;
 pub mod iat;
+pub mod native_pad;
 pub mod prompts;
 pub mod title;
 pub mod window;
@@ -26,7 +28,7 @@ mod entry {
     use windows_sys::Win32::Foundation::HMODULE;
     use windows_sys::core::BOOL;
 
-    use crate::{iat, prompts, title, window};
+    use crate::{iat, native_pad, prompts, title, window};
 
     const DLL_PROCESS_ATTACH: u32 = 1;
     const DLL_PROCESS_DETACH: u32 = 0;
@@ -63,6 +65,10 @@ mod entry {
     #[unsafe(no_mangle)]
     pub extern "system" fn tequila_mod_shutdown() {
         set_env("LARP_KBM_MOD_RELOADING", "1");
+        crate::ui::close();
+        crate::hints_overlay::shutdown();
+        native_pad::uninstall();
+        larp_hle::modules::gameinput::mouse::stop_raw_thread();
         window::shutdown();
         let base = GAMEINPUT_IAT_BASE.swap(0, Ordering::AcqRel);
         let iat_rva = GAMEINPUT_IAT_RVA.swap(0, Ordering::AcqRel);
@@ -97,19 +103,35 @@ mod entry {
                     return 1;
                 }
 
+                let reloading = read_env("LARP_KBM_MOD_RELOADING").as_deref() == Some("1");
                 // Capture the user's original LARP_PROMPTS before we silence host
-                // prompt hooks on early-load launchers (Vodka / Larp).
-                let _ = SAVED_PROMPTS.set(read_env("LARP_PROMPTS"));
+                // prompt hooks on cold start, and preserve it across hot-reloads.
+                let orig_prompts = if reloading {
+                    read_env("LARP_KBM_MOD_SAVED_PROMPTS")
+                } else {
+                    let orig = read_env("LARP_PROMPTS");
+                    if let Some(ref val) = orig {
+                        set_env("LARP_KBM_MOD_SAVED_PROMPTS", val);
+                    }
+                    orig
+                };
+                let _ = SAVED_PROMPTS.set(orig_prompts);
 
                 // Early-load launchers (Vodka, Larp) load mods before `run::run`.
-                // Turning off their older built-in mnk / prompts / nativekbm hooks
-                // avoids hook races and double-hooking; deferred launchers (Tequila)
+                // Turning off their older built-in mnk / nativekbm hooks avoids
+                // hook races and double-hooking; deferred launchers (Tequila)
                 // already have the title mapped and are handled via disk-PE restore.
                 if !title::is_title_mapped(hinst) {
                     set_env("LARP_MNK", "0");
-                    set_env("LARP_PROMPTS", "0");
                     set_env("LARP_NATIVE_KBM", "0");
                 }
+                // Always silence host built-in prompts & raw-mouse thread on cold
+                // start (including Tequila Native where the title is the main exe
+                // and already mapped during `DllMain`).
+                if !reloading {
+                    set_env("LARP_PROMPTS", "0");
+                }
+                set_env("LARP_MOUSE_RAW_THREAD", "0");
 
                 let _ = std::thread::Builder::new()
                     .name("larp-kbm-mod".into())
@@ -127,91 +149,161 @@ mod entry {
         1
     }
 
+    fn boot_log(msg: &str) {
+        eprintln!("[larp-kbm-mod] {msg}");
+    }
+
     fn bootstrap() {
         let self_mod = SELF_MODULE.load(Ordering::Acquire) as HMODULE;
+        boot_log(&format!("bootstrap start mod={:#x}", self_mod as usize));
         configure_controls_ini(self_mod);
+
+        let reloading = read_env("LARP_KBM_MOD_RELOADING").as_deref() == Some("1");
+        let saved_prompts = SAVED_PROMPTS.get().and_then(|v| v.as_deref());
+        let mut prompts_installed_early = false;
+
+        // On Tequila Native cold start (`start.rs:200`), `mods::load_mods()` runs
+        // BEFORE `tequila_input::install` and BEFORE any title thread exists.
+        // Because `DllMain` already set `LARP_PROMPTS=0`, Tequila Native's own
+        // `prompts::install` is a no-op. Installing our prompt hooks right here
+        // and unblocking `tequila_mod_init()` guarantees EVERY Scaleform movie
+        // (including `pause_menu` and `hud_quick_select`) gets our rewritten
+        // `input_icons.gfx`, while eliminating the 5 s `tequila_mod_init` stall.
+        if !reloading && let Some(early_title) = title::find_title_module(self_mod) {
+            // SAFETY: `early_title.base..+size` is the mapped retail title image.
+            let image_slice = unsafe {
+                std::slice::from_raw_parts(early_title.base as *const u8, early_title.size)
+            };
+            let has_named_gi = iat::find_import_iat_rva(image_slice, "GameInputCreate").is_some();
+            if !has_named_gi && !title::host_already_hooked_direct_actions(&early_title) {
+                set_env("LARP_CONTROLS", "direct");
+                set_env("LARP_MNK", "1");
+                set_env("LARP_MAP_MOUSE", "full");
+                set_env("LARP_NATIVE_KBM", "0");
+                let _ = larp_hle::modules::gameinput::mouse::controls_mode();
+                let _ = larp_hle::modules::gameinput::mouse::mnk_enabled();
+                prompts::install(&early_title, saved_prompts);
+                prompts_installed_early = true;
+                BOOTSTRAP_READY.store(true, Ordering::Release);
+                boot_log(&format!(
+                    "early Tequila Native prompts installed before host init (base {:#x})",
+                    early_title.base
+                ));
+            }
+        }
 
         let deadline = Instant::now() + Duration::from_secs(120);
         let (title_img, gameinput_iat_rva) = loop {
             if let Some(found) = title::find_title_module(self_mod) {
+                // SAFETY: `found.base` is the verified retail 1.0.2.1 title image.
+                let is_native = unsafe { native_pad::is_tequila_native(found.base) };
                 // SAFETY: `found.base..found.base + found.size` is the mapped title image.
                 let image_slice = unsafe {
                     std::slice::from_raw_parts(found.base as *const u8, found.size)
                 };
-                if let Some(iat_rva) = iat::find_import_iat_rva(image_slice, "GameInputCreate") {
-                    // Wait until the host launcher's `bind_imports` has populated the IAT slot.
-                    // SAFETY: `iat_rva` was validated to lie inside the mapped image.
-                    let bound = unsafe { iat::read_iat_slot(found.base, iat_rva) };
-                    if bound != 0 {
-                        break (found, iat_rva);
-                    }
+                let bound_iat = iat::find_import_iat_rva(image_slice, "GameInputCreate").filter(
+                    |&rva| {
+                        // SAFETY: `rva` was validated to lie inside the mapped image.
+                        unsafe { iat::read_iat_slot(found.base, rva) != 0 }
+                    },
+                );
+                if is_native || bound_iat.is_some() {
+                    boot_log(&format!(
+                        "found title base={:#x} is_tequila_native={is_native} iat={bound_iat:?}",
+                        found.base
+                    ));
+                    break (found, bound_iat);
                 }
             }
             if Instant::now() >= deadline {
-                eprintln!("[larp-kbm-mod] timed out waiting for retail title image");
+                boot_log("timed out waiting for retail title image");
                 return;
             }
-            std::thread::sleep(Duration::from_millis(15));
+            std::thread::sleep(Duration::from_millis(5));
         };
 
-        let reloading = read_env("LARP_KBM_MOD_RELOADING").as_deref() == Some("1");
         if reloading {
             set_env("LARP_KBM_MOD_RELOADING", "0");
             let restored = title::restore_all_mod_hooks(&title_img);
-            eprintln!("[larp-kbm-mod] hot-reload takeover: restored {restored} hook site(s)");
-        } else if title::host_already_hooked_direct_actions(&title_img) {
-            eprintln!("[larp-kbm-mod] host already installed direct-action KBM; standing down");
-            BOOTSTRAP_READY.store(true, Ordering::Release);
-            return;
-        }
-
-        // 1. Immediately hijack the title's `GameInputCreate` IAT slot so the
-        //    title binds to our `larp_hle::modules::gameinput` implementation.
-        let our_gameinput = larp_hle::modules::gameinput::GameInputCreate as *const () as usize;
-        // SAFETY: `gameinput_iat_rva` is the verified IAT slot for `GameInputCreate`.
-        match unsafe { iat::write_iat_slot(title_img.base, gameinput_iat_rva, our_gameinput) } {
-            Ok(prev) => {
-                GAMEINPUT_IAT_BASE.store(title_img.base, Ordering::Release);
-                GAMEINPUT_IAT_RVA.store(gameinput_iat_rva, Ordering::Release);
-                GAMEINPUT_IAT_ORIG.store(prev, Ordering::Release);
-                eprintln!(
-                    "[larp-kbm-mod] GameInputCreate IAT {gameinput_iat_rva:#x} hooked (prev {prev:#x})"
-                );
-                // Initialize the host launcher's own GameInput hub once so its
-                // F10 settings menu and F9 performance HUD polling thread starts
-                // even though the title binds to our direct-action GameInput.
-                if prev != 0
-                    && prev != our_gameinput
-                    && read_env("LARP_KBM_MOD_HOST_GI_INIT").as_deref() != Some("1")
-                {
-                    set_env("LARP_KBM_MOD_HOST_GI_INIT", "1");
-                    type HostGameInputCreate = unsafe extern "system" fn(*mut *const c_void) -> i32;
-                    let mut host_obj: *const c_void = std::ptr::null();
-                    // SAFETY: `prev` is the host launcher's original GameInputCreate pointer.
-                    let host_fn: HostGameInputCreate = unsafe { std::mem::transmute(prev) };
-                    let hr = unsafe { host_fn(&mut host_obj) };
-                    eprintln!("[larp-kbm-mod] initialized host GameInput hub for F10/F9 (hr={hr:#x})");
+            boot_log(&format!("hot-reload takeover: restored {restored} hook site(s)"));
+        } else {
+            if gameinput_iat_rva.is_none() {
+                // Wait briefly for `tequila_input::install` to finish placing
+                // `mouselook`/`vehicle`/`native_actions` (`0x0223_2ff0` is last).
+                let wait_until = Instant::now() + Duration::from_millis(120);
+                while Instant::now() < wait_until {
+                    let native_actions_live = unsafe {
+                        std::slice::from_raw_parts((title_img.base + 0x0223_2ff0) as *const u8, 5)
+                    };
+                    if native_actions_live[0] == 0xE9 || native_actions_live[0] == 0xFF {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
                 }
             }
-            Err(err) => {
-                eprintln!("[larp-kbm-mod] failed to hook GameInputCreate IAT: {err}");
+            if title::host_already_hooked_direct_actions(&title_img) {
+                boot_log("host already installed direct-action KBM; standing down");
                 BOOTSTRAP_READY.store(true, Ordering::Release);
                 return;
             }
         }
 
-        // 2. Force our DLL's own `controls_mode()` to Direct and ensure map/camera hooks are enabled.
+        // 1. Force our DLL's own `controls_mode()`, `mnk_enabled()`, and
+        //    `raw_thread_wanted()` caches to initialize as Direct + MNK + raw-thread
+        //    BEFORE we silence `LARP_MNK` / `LARP_MOUSE_RAW_THREAD` for the host.
         set_env("LARP_CONTROLS", "direct");
         set_env("LARP_MNK", "1");
         set_env("LARP_MAP_MOUSE", "full");
         set_env("LARP_NATIVE_KBM", "0");
+        set_env("LARP_MOUSE_RAW_THREAD", "1");
+        let _ = larp_hle::modules::gameinput::mouse::controls_mode();
+        let _ = larp_hle::modules::gameinput::mouse::mnk_enabled();
+        let _ = larp_hle::modules::gameinput::mouse::raw_thread_wanted();
+        set_env("LARP_MOUSE_RAW_THREAD", "0");
+
+        // 2. Hijack the title's `GameInputCreate` IAT slot when present (Classic Larp/Vodka).
+        if let Some(iat_rva) = gameinput_iat_rva {
+            let our_gameinput = larp_hle::modules::gameinput::GameInputCreate as *const () as usize;
+            // SAFETY: `iat_rva` is the verified IAT slot for `GameInputCreate`.
+            match unsafe { iat::write_iat_slot(title_img.base, iat_rva, our_gameinput) } {
+                Ok(prev) => {
+                    GAMEINPUT_IAT_BASE.store(title_img.base, Ordering::Release);
+                    GAMEINPUT_IAT_RVA.store(iat_rva, Ordering::Release);
+                    GAMEINPUT_IAT_ORIG.store(prev, Ordering::Release);
+                    boot_log(&format!("GameInputCreate IAT {iat_rva:#x} hooked (prev {prev:#x})"));
+                    if prev != 0
+                        && prev != our_gameinput
+                        && read_env("LARP_KBM_MOD_HOST_GI_INIT").as_deref() != Some("1")
+                    {
+                        set_env("LARP_KBM_MOD_HOST_GI_INIT", "1");
+                        set_env("LARP_MNK", "0");
+                        type HostGameInputCreate = unsafe extern "system" fn(*mut *const c_void) -> i32;
+                        let mut host_obj: *const c_void = std::ptr::null();
+                        // SAFETY: `prev` is the host launcher's original GameInputCreate pointer.
+                        let host_fn: HostGameInputCreate = unsafe { std::mem::transmute(prev) };
+                        let hr = unsafe { host_fn(&mut host_obj) };
+                        boot_log(&format!("initialized host GameInput hub for F10/F9 (hr={hr:#x})"));
+                    }
+                }
+                Err(err) => {
+                    boot_log(&format!("failed to hook GameInputCreate IAT: {err}"));
+                    BOOTSTRAP_READY.store(true, Ordering::Release);
+                    return;
+                }
+            }
+        }
 
         // 3. Restore any older hooks placed by deferred-mod hosts (e.g. Tequila).
-        let restored = title::restore_conflicting_hooks(&title_img);
+        //    Skip restoring prompt hooks on Tequila Native cold start (already
+        //    installed early) and on hot-reload (`restore_all_mod_hooks` already
+        //    restored reloadable sites while preserving `r1`'s `movie_address_builder`).
+        let restored = if prompts_installed_early || reloading {
+            title::restore_conflicting_non_prompt_hooks(&title_img)
+        } else {
+            title::restore_conflicting_hooks(&title_img)
+        };
         if restored > 0 {
-            eprintln!(
-                "[larp-kbm-mod] restored {restored} host hook site(s) before installing direct-action KBM"
-            );
+            boot_log(&format!("restored {restored} host hook site(s) before installing direct-action KBM"));
         }
 
         // 4. Install direct-action input, camera mouse, map mouse, vehicle, and prompts hooks.
@@ -219,7 +311,7 @@ mod entry {
         if let Err(err) = unsafe {
             larp_hle::modules::gameinput::install_actions(title::RETAIL_BUILD_HASH, title_img.base)
         } {
-            eprintln!("[larp-kbm-mod] install_actions failed: {err}");
+            boot_log(&format!("install_actions failed: {err}"));
             BOOTSTRAP_READY.store(true, Ordering::Release);
             return;
         }
@@ -227,20 +319,31 @@ mod entry {
         unsafe { larp_hle::mapmouse::install(title_img.base) };
         // SAFETY: verified retail build 1.0.2.1 mapped at `title_img.base`.
         unsafe { larp_hle::mousehook::install(title_img.base) };
+        larp_hle::modules::gameinput::mouse::start_raw_thread();
         // SAFETY: verified retail build 1.0.2.1 mapped at `title_img.base`.
+        let asked_ac = read_env("LARP_VEHICLE_AUTO_CENTER");
+        if asked_ac.is_none() {
+            set_env("LARP_VEHICLE_AUTO_CENTER", "0");
+        }
         unsafe { larp_hle::vehicle::install(title::RETAIL_BUILD_HASH, title_img.base) };
+        if asked_ac.as_deref().is_none_or(|v| matches!(v.trim(), "" | "0" | "off" | "false")) {
+            larp_hle::vehicle::set_auto_center_mode(
+                larp_hle::modules::gameinput::mouse::AutoCenterMode::Off,
+            );
+        }
+        // SAFETY: verified retail build 1.0.2.1 mapped at `title_img.base`.
+        let native_wrapped = unsafe { native_pad::install(title_img.base) };
+        boot_log(&format!("native_pad::install={native_wrapped}"));
 
-        let saved_prompts = SAVED_PROMPTS.get().and_then(|v| v.as_deref());
-        prompts::install(&title_img, saved_prompts);
+        if !prompts_installed_early {
+            prompts::install(&title_img, saved_prompts);
+        }
         if reloading {
             larp_game::prompts::hook::assume_hot_reload_ready();
         }
         larp_hle::modules::gameinput::install_dualsense_triggers();
 
-        eprintln!(
-            "[larp-kbm-mod] direct-action KBM active (base {:#x})",
-            title_img.base
-        );
+        boot_log(&format!("direct-action KBM active (base {:#x})", title_img.base));
         BOOTSTRAP_READY.store(true, Ordering::Release);
 
         // 5. Watch for the presentation window and subclass its WNDPROC.
