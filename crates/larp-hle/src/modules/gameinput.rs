@@ -397,7 +397,7 @@ fn build_direct_pad(
             pad.buttons |= RIGHT;
         }
     }
-    if enabled && actions::list_confirm_blocked() && mouse::bound_vk_held(keys, buttons, 0x20) {
+    if enabled && actions::list_confirm_blocked() {
         pad.buttons &= !A;
     }
     pad
