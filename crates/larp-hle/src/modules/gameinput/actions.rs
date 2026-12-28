@@ -2797,7 +2797,9 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
     let allow_dialog_confirm = FRONTEND_CONFIRM.with(|gate| gate.borrow_mut().allow_cancel(scene == Scene::FrontendDialog, confirm_held));
     let list_active = enabled && (contexts.contains(&0x495b_b41a) || contexts.contains(&0x099f_0fed))
         && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
-    let list_confirm = LIST_CONFIRM.with(|gate| gate.borrow_mut().allow_cancel(list_active, mouse::bound_vk_held(keys, buttons, 0x20)));
+    let opening_or_confirm_held = mouse::bound_vk_held(keys, buttons, b'F')
+        || mouse::bound_vk_held(keys, buttons, 0x20);
+    let list_confirm = LIST_CONFIRM.with(|gate| gate.borrow_mut().allow_cancel(list_active, opening_or_confirm_held));
     LIST_CONFIRM_BLOCKED.store(!list_confirm, Ordering::Release);
     let list_cancel_menu = list_active || (contexts.contains(&0x1daf_09ec) && contexts.contains(&0x495b_b41a));
     let trunk_cancel = TRUNK_CANCEL.with(|gate| gate.borrow_mut().allow_cancel(list_cancel_menu, mouse::bound_vk_held(keys, 0, b'R')));
@@ -3381,9 +3383,6 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
             for index in [425, 428] { current.remove(hashes[index]); }
         }
     }
-    if enabled && contexts.contains(&0xb1f4_6ede) && contexts.contains(&0x495b_b41a) {
-        current.only(hashes[425], mouse::bound_vk_held(keys, buttons, b'F') || configured(425));
-    }
     {
         let shower = enabled && scene == Scene::Normal && contexts.contains(&name_hash("OnFoot"))
             && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673)
@@ -3531,7 +3530,7 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
         current.insert(0xe584_0c9c, 1.0);
     }
     if !list_confirm {
-        for index in [396, 425] {
+        for index in [384, 396, 410, 425] {
             if let Ok(position) = current.0.binary_search_by_key(&hashes[index], |&(hash, _)| hash) { current.0.remove(position); }
         }
     }
