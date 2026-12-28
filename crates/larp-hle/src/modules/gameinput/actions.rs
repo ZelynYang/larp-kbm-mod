@@ -1161,6 +1161,7 @@ static MOSQUITO_CONTEXT_AT: AtomicU64 = AtomicU64::new(0);
 static DRONE_CONTEXT_AT: AtomicU64 = AtomicU64::new(0);
 static CAMERA_VIEW_CONTEXT_AT: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_TV_GAME: AtomicU8 = AtomicU8::new(0);
+static TV_GAME_LAST_SEEN: AtomicU64 = AtomicU64::new(0);
 static NEW_VIDEO_GAME_ACTIVE: AtomicBool = AtomicBool::new(false);
 static NEW_VIDEO_GAME_MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
 static THIRD_VIDEO_GAME_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -1200,7 +1201,14 @@ static GYM_RIGHT: AtomicU64 = AtomicU64::new(0);
 
 unsafe extern "C" fn scene_context(regs: *mut larp_loader::callhook::Regs) {
     // SAFETY: the call hook passes its saved register frame.
-    let target = match unsafe { (*regs).r8 as u32 } {
+    let context = unsafe { (*regs).r8 as u32 };
+    if [0x947a_35e5, 0x929e_0a34, 0xc8a2_cac4, 0xb8a7_0c2e, 0xa21d_5243,
+        0xdd4d_bd7a, 0x7fb8_07a3, 0xdd1e_5fa9, 0xfb6f_e25b].contains(&context)
+    {
+        TV_GAME_LAST_SEEN.store(super::now().saturating_add(1), Ordering::Relaxed);
+    }
+    // SAFETY: the call hook passes its saved register frame.
+    let target = match context {
         0x27d8_df74 => &GYM_CONTEXT_AT,
         0xcd12_9902 => &ORDER_CONTEXT_AT,
         0x0879_24b0 => &BROWSE_CONTEXT_AT,
@@ -2535,8 +2543,15 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
         else if contexts.iter().any(|context| [0xdd4d_bd7a, 0x7fb8_07a3].contains(context)) { 3 }
         else if contexts.contains(&0xdd1e_5fa9) { 4 }
         else { 0 };
-    if tv_game_hit != 0 { ACTIVE_TV_GAME.store(tv_game_hit, Ordering::Release); }
+    if tv_game_hit != 0 {
+        ACTIVE_TV_GAME.store(tv_game_hit, Ordering::Release);
+        TV_GAME_LAST_SEEN.store(now.saturating_add(1), Ordering::Relaxed);
+    }
     if !contexts.contains(&name_hash("OnFoot")) || contexts.contains(&0x93ed_4b55) || contexts.contains(&0x3b23_f0a2) {
+        ACTIVE_TV_GAME.store(0, Ordering::Release);
+    }
+    let last = TV_GAME_LAST_SEEN.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last - 1) > 2_000_000 {
         ACTIVE_TV_GAME.store(0, Ordering::Release);
     }
     let tv_game = if enabled && mouse::mouse_captured() && contexts.contains(&name_hash("OnFoot"))
