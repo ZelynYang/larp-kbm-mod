@@ -33,6 +33,8 @@ const MIN_TITLE_IMAGE_SIZE: usize = 0x0700_0000;
 /// Code RVAs that Tequila or Vodka's older input/mouselook/vehicle hooks may
 /// patch before deferred mods load.
 const CONFLICTING_CODE_SITES: &[(usize, usize)] = &[
+    (0x041c_b928, 5), // gameinput::actions UPDATE_CALL
+    (0x019c_fab2, 5), // gameinput::actions scene-context call
     (0x0223_2ff0, 16), // native_actions INPUT_UPDATE
     (0x006a_ebb1, 5),  // gameinput::connection SELECT_CALL
     (0x00e4_e3d0, 16), // mouselook / mousehook LOOK_PULL

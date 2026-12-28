@@ -39,6 +39,7 @@ mod entry {
     static GAMEINPUT_IAT_RVA: AtomicU32 = AtomicU32::new(0);
     static GAMEINPUT_IAT_ORIG: AtomicUsize = AtomicUsize::new(0);
     static BOOTSTRAP_READY: AtomicBool = AtomicBool::new(false);
+    static EARLY_MOD_LOAD: AtomicBool = AtomicBool::new(false);
 
     /// Called by Tequila's mod loader immediately after `LoadLibraryW` (outside
     /// the OS loader lock and before the title main thread starts). Waits for
@@ -121,7 +122,10 @@ mod entry {
                 // Turning off their older built-in mnk / nativekbm hooks avoids
                 // hook races and double-hooking; deferred launchers (Tequila)
                 // already have the title mapped and are handled via disk-PE restore.
-                if !title::is_title_mapped(hinst) {
+                let early_mod_load = !title::is_title_mapped(hinst);
+                EARLY_MOD_LOAD.store(early_mod_load, Ordering::Release);
+                if early_mod_load {
+                    set_env("LARP_CONTROLS", "direct");
                     set_env("LARP_MNK", "0");
                     set_env("LARP_NATIVE_KBM", "0");
                 }
@@ -153,12 +157,43 @@ mod entry {
         eprintln!("[larp-kbm-mod] {msg}");
     }
 
+    fn legacy_vodka_host() -> bool {
+        let Ok(exe) = std::env::current_exe() else { return false };
+        let Some(name) = exe.file_name().and_then(|n| n.to_str()) else { return false };
+        if !name.eq_ignore_ascii_case("vodka.exe")
+            && !name.eq_ignore_ascii_case("vodka-continued.exe")
+        {
+            return false;
+        }
+        let Ok(bytes) = std::fs::read(exe) else { return false };
+        let marker = b"native actions: hooked input update";
+        bytes.windows(marker.len()).any(|window| window == marker)
+    }
+
+    fn executable_address(address: usize) -> bool {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+            PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, VirtualQuery,
+        };
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: VirtualQuery only inspects the address and writes to the valid local structure.
+        let size = unsafe {
+            VirtualQuery(address as *const c_void, &mut info, std::mem::size_of_val(&info))
+        };
+        size != 0 && info.State == MEM_COMMIT && info.Protect & PAGE_GUARD == 0
+            && matches!(info.Protect & 0xff, PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
+    }
+
     fn bootstrap() {
         let self_mod = SELF_MODULE.load(Ordering::Acquire) as HMODULE;
         boot_log(&format!("bootstrap start mod={:#x}", self_mod as usize));
         configure_controls_ini(self_mod);
 
         let reloading = read_env("LARP_KBM_MOD_RELOADING").as_deref() == Some("1");
+        let legacy_vodka = EARLY_MOD_LOAD.load(Ordering::Acquire) && !reloading && legacy_vodka_host();
+        if legacy_vodka {
+            boot_log("legacy Vodka host detected; installing before the title starts");
+        }
         let saved_prompts = SAVED_PROMPTS.get().and_then(|v| v.as_deref());
         let mut prompts_installed_early = false;
 
@@ -204,7 +239,8 @@ mod entry {
                 let bound_iat = iat::find_import_iat_rva(image_slice, "GameInputCreate").filter(
                     |&rva| {
                         // SAFETY: `rva` was validated to lie inside the mapped image.
-                        unsafe { iat::read_iat_slot(found.base, rva) != 0 }
+                        let address = unsafe { iat::read_iat_slot(found.base, rva) };
+                        if legacy_vodka { executable_address(address) } else { address != 0 }
                     },
                 );
                 if is_native || bound_iat.is_some() {
@@ -241,7 +277,20 @@ mod entry {
                     std::thread::sleep(Duration::from_millis(2));
                 }
             }
-            if title::host_already_hooked_direct_actions(&title_img) {
+            if EARLY_MOD_LOAD.load(Ordering::Acquire) && !legacy_vodka {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !title::host_already_hooked_direct_actions(&title_img)
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                if title::host_already_hooked_direct_actions(&title_img) {
+                    std::thread::sleep(Duration::from_millis(120));
+                    boot_log("host direct-action hook is in place; taking input hooks over after startup");
+                } else {
+                    boot_log("host direct-action hook not seen; installing input hooks directly");
+                }
+            } else if !legacy_vodka && title::host_already_hooked_direct_actions(&title_img) {
                 boot_log("host already installed direct-action KBM; standing down");
                 BOOTSTRAP_READY.store(true, Ordering::Release);
                 return;
@@ -252,14 +301,25 @@ mod entry {
         //    `raw_thread_wanted()` caches to initialize as Direct + MNK + raw-thread
         //    BEFORE we silence `LARP_MNK` / `LARP_MOUSE_RAW_THREAD` for the host.
         set_env("LARP_CONTROLS", "direct");
-        set_env("LARP_MNK", "1");
+        if !legacy_vodka {
+            set_env("LARP_MNK", "1");
+        }
         set_env("LARP_MAP_MOUSE", "full");
         set_env("LARP_NATIVE_KBM", "0");
-        set_env("LARP_MOUSE_RAW_THREAD", "1");
+        if legacy_vodka {
+            larp_hle::modules::gameinput::mouse::request_mod_raw_thread();
+            larp_hle::modules::gameinput::request_host_settings();
+        } else {
+            set_env("LARP_MOUSE_RAW_THREAD", "1");
+        }
         let _ = larp_hle::modules::gameinput::mouse::controls_mode();
         let _ = larp_hle::modules::gameinput::mouse::mnk_enabled();
         let _ = larp_hle::modules::gameinput::mouse::raw_thread_wanted();
         set_env("LARP_MOUSE_RAW_THREAD", "0");
+        if EARLY_MOD_LOAD.load(Ordering::Acquire) {
+            set_env("LARP_MNK", "0");
+            larp_hle::modules::gameinput::request_keyboard_pad_stays_connected();
+        }
 
         // 2. Hijack the title's `GameInputCreate` IAT slot when present (Classic Larp/Vodka).
         if let Some(iat_rva) = gameinput_iat_rva {
@@ -272,11 +332,11 @@ mod entry {
                     GAMEINPUT_IAT_ORIG.store(prev, Ordering::Release);
                     boot_log(&format!("GameInputCreate IAT {iat_rva:#x} hooked (prev {prev:#x})"));
                     if prev != 0
+                        && prev <= isize::MAX as usize
                         && prev != our_gameinput
                         && read_env("LARP_KBM_MOD_HOST_GI_INIT").as_deref() != Some("1")
                     {
                         set_env("LARP_KBM_MOD_HOST_GI_INIT", "1");
-                        set_env("LARP_MNK", "0");
                         type HostGameInputCreate = unsafe extern "system" fn(*mut *const c_void) -> i32;
                         let mut host_obj: *const c_void = std::ptr::null();
                         // SAFETY: `prev` is the host launcher's original GameInputCreate pointer.
@@ -347,7 +407,7 @@ mod entry {
         BOOTSTRAP_READY.store(true, Ordering::Release);
 
         // 5. Watch for the presentation window and subclass its WNDPROC.
-        window::watch_loop();
+        window::watch_loop(legacy_vodka);
     }
 
     /// If `LARP_CONTROLS_INI` is unset and `controls.ini` exists beside this mod

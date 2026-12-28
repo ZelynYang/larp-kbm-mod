@@ -52,6 +52,29 @@ pub enum ControlsMode {
     Pad,
 }
 
+static MOD_RAW_THREAD_REQUESTED: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static EXTERNAL_MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+pub fn request_mod_raw_thread() {
+    MOD_RAW_THREAD_REQUESTED.store(true, Ordering::Release);
+}
+
+#[cfg(windows)]
+pub fn set_external_menu_open(open: bool) -> bool {
+    EXTERNAL_MENU_OPEN.swap(open, Ordering::AcqRel)
+}
+
+#[cfg(windows)]
+pub fn external_menu_open() -> bool {
+    EXTERNAL_MENU_OPEN.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+fn menu_is_open() -> bool {
+    external_menu_open() || crate::settings::is_open()
+}
+
 pub fn controls_mode() -> ControlsMode {
     static MODE: OnceLock<ControlsMode> = OnceLock::new();
     *MODE.get_or_init(|| {
@@ -1901,7 +1924,8 @@ fn store() -> &'static Mutex<LiveStore> {
         let raw_thread = custom
             .get("mouse_raw_thread")
             .map(|v| switch_on("controls.ini (mouse_raw_thread)", v))
-            .unwrap_or_else(|| larp_core::switch::on("LARP_MOUSE_RAW_THREAD"));
+            .unwrap_or_else(|| MOD_RAW_THREAD_REQUESTED.load(Ordering::Acquire)
+                || larp_core::switch::on("LARP_MOUSE_RAW_THREAD"));
         MOUSE_RAW_THREAD.store(raw_thread, Ordering::Relaxed);
         let live_reload = custom
             .get("live_reload")
@@ -3987,6 +4011,9 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
             return false;
         }
         let _state_guard = CAPTURE_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if EXTERNAL_MENU_OPEN.load(Ordering::Acquire) {
+            return false;
+        }
         if !register_raw_mouse_for(target) {
             return false;
         }
@@ -4108,7 +4135,7 @@ pub(super) fn retake_after_release() {
     if hwnd == 0 || !mnk_enabled() {
         return;
     }
-    if crate::settings::is_open() {
+    if menu_is_open() {
         // Promote an F10 press observed before the poll thread opened the menu
         // even when no window message arrives while the menu is open.
         let _ = MENU_CAPTURE.compare_exchange(
@@ -4213,7 +4240,7 @@ fn sync_menu_capture(hwnd: windows_sys::Win32::Foundation::HWND) {
     SYNC_POSTED.store(false, Ordering::Release);
     let target = hwnd as usize;
     let wanted = ui::free_reason().is_some();
-    let elsewhere = crate::settings::is_open() || crate::mapmouse::is_map_active();
+    let elsewhere = menu_is_open() || crate::mapmouse::is_map_active();
     let usable = os_is_foreground(target) && super::maps_keys();
     match menu_capture(wanted, owns_capture(target), TITLE_MENU_RELEASED.load(Ordering::Relaxed), elsewhere, usable) {
         MenuCapture::LetGo => {
@@ -4275,7 +4302,7 @@ fn native_message(
         if message == wm::WM_LBUTTONDOWN
             && mnk_enabled()
             && !is_captured()
-            && !crate::settings::is_open()
+            && !menu_is_open()
             && !crate::mapmouse::is_map_active()
             && super::maps_keys()
             && !crate::nativekbm::ui::wants_clicks()
@@ -4411,7 +4438,7 @@ pub fn handle_window_message(
     } else {
         crate::mapmouse::active_input_generation()
     };
-    let menu_open = crate::settings::is_open();
+    let menu_open = menu_is_open();
     if menu_open {
         if owns_capture(target) {
             set_capture(hwnd, false);

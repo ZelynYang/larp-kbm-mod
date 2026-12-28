@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -55,6 +55,18 @@ pub unsafe fn install_actions(hash: &str, base: usize) -> Result<(), String> {
         unsafe { connection::install(base)?; }
     }
     Ok(())
+}
+
+static KEEP_KEYBOARD_PAD_REQUESTED: AtomicBool = AtomicBool::new(false);
+static HOST_SETTINGS_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Keeps the keyboard's virtual pad connected for the first input hub.
+pub fn request_keyboard_pad_stays_connected() {
+    KEEP_KEYBOARD_PAD_REQUESTED.store(true, Ordering::Release);
+}
+
+pub fn request_host_settings() {
+    HOST_SETTINGS_REQUESTED.store(true, Ordering::Release);
 }
 
 pub fn action_prompt_bindings() -> Vec<(u32, Vec<u32>)> { actions::prompt_bindings() }
@@ -1928,6 +1940,7 @@ mod fishing_reel_tests {
 
 struct State {
     mapped: bool,
+    keep_keyboard_pad_connected: bool,
     drop_pause: drop_pause::DropPause,
     takeover: takeover::Takeover,
     taps: [taps::Taps; FALLBACK + 1],
@@ -1989,6 +2002,7 @@ impl Hub {
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
+                keep_keyboard_pad_connected: KEEP_KEYBOARD_PAD_REQUESTED.swap(false, Ordering::AcqRel),
                 drop_pause: Default::default(),
                 takeover: Default::default(),
                 taps: Default::default(),
@@ -2078,7 +2092,15 @@ impl Hub {
         let keys = perf_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
-        let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        #[cfg(windows)]
+        let menu_blocked = if HOST_SETTINGS_REQUESTED.load(Ordering::Acquire) {
+            mouse::external_menu_open()
+        } else {
+            menu_input(&pads, &keys)
+        };
+        #[cfg(not(windows))]
+        let menu_blocked = menu_input(&pads, &keys);
+        let blocked = menu_blocked || larp_gpu::pipeline::holding_input();
         let events = {
             let mut state = self.state();
             let (events, switched_from) =
@@ -2158,11 +2180,14 @@ impl State {
             keys.clear();
         }
         let any_pad = pads.iter().any(Option::is_some);
+        let keyboard_pad_always_connected = self.keep_keyboard_pad_connected
+            && mouse::direct_actions_active()
+            && mouse::mnk_enabled();
         // Publish the selected pad before drop-pause and maps_keys consult last_input.
         // Keyboard is applied afterward so it wins if both sources report input.
         let takeover = self.takeover.poll_with_inputs(
             &mut pads,
-            self.slots[FALLBACK].connected,
+            self.slots[FALLBACK].connected || keyboard_pad_always_connected,
             blocked,
             pad_inputs,
         );
@@ -2176,12 +2201,12 @@ impl State {
         }
         // While the pad in use is gone, no stand-in: the title shows its own
         // "controller disconnected" screen.
+        let mapped = !blocked && maps_keys();
         let held_back = self.drop_pause.poll(drop_pause::Seen {
             any_pad,
             last: last_input(),
             blocked,
-        });
-        let mapped = !blocked && maps_keys();
+        }) && !keyboard_pad_always_connected;
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
             // Relative mouse packets received during the other device's turn
             // must not all become one turn of the camera on hand-off.
