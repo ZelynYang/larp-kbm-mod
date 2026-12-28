@@ -27,12 +27,18 @@ static HOST_F10_OPEN: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static RECAPTURE_PENDING: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
+static VODKA_HOST: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
 pub(crate) const RESUME_GAME_MOUSE: u32 = wm::WM_APP + 0x4b;
 
 /// Whether the host launcher's F10 overlay is currently open.
 #[cfg(windows)]
 pub fn host_f10_open() -> bool {
-    HOST_F10_OPEN.load(Ordering::Acquire)
+    if VODKA_HOST.load(Ordering::Acquire) {
+        larp_hle::modules::gameinput::mouse::external_menu_open()
+    } else {
+        HOST_F10_OPEN.load(Ordering::Acquire)
+    }
 }
 
 /// Returns whether `msg` is a mouse/cursor message that should not fall through
@@ -49,14 +55,56 @@ pub fn is_mouse_message(msg: u32) -> bool {
 
 /// Polls for the game window and subclasses it (re-subclassing if recreated).
 #[cfg(windows)]
-pub fn watch_loop() {
+pub fn watch_loop(vodka_host: bool) {
+    VODKA_HOST.store(vodka_host, Ordering::Release);
+    let mut had_settings_child = false;
+    let mut f5_down = false;
     while !STOP_WATCH.load(Ordering::Acquire) {
         if SUBCLASSED_HWND.load(Ordering::Acquire) == 0
             && let Some(hwnd) = find_game_window()
         {
             install_subclass(hwnd);
         }
-        std::thread::sleep(Duration::from_millis(50));
+        if vodka_host {
+            let hwnd = SUBCLASSED_HWND.load(Ordering::Acquire) as HWND;
+            let child = !hwnd.is_null() && vodka_settings_child(hwnd);
+            if child {
+                update_vodka_menu(hwnd, true);
+                // SAFETY: read-only keyboard and foreground-window queries.
+                let down = unsafe {
+                    wm::GetForegroundWindow() == hwnd
+                        && windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x74) < 0
+                };
+                if f5_down && !down && unsafe { wm::GetForegroundWindow() } == hwnd {
+                    crate::ui::open(hwnd);
+                }
+                f5_down = down;
+            } else {
+                if had_settings_child && !hwnd.is_null() {
+                    update_vodka_menu(hwnd, false);
+                }
+                f5_down = false;
+            }
+            had_settings_child = child;
+        }
+        std::thread::sleep(Duration::from_millis(if vodka_host { 10 } else { 50 }));
+    }
+}
+
+#[cfg(windows)]
+fn vodka_settings_child(hwnd: HWND) -> bool {
+    const CLASS: &[u16] = &[
+        86, 111, 100, 107, 97, 83, 101, 116, 116, 105, 110, 103, 115, 73, 110, 112, 117, 116, 0,
+    ];
+    // SAFETY: the class name is NUL-terminated; a stale window handle fails the query.
+    !unsafe { wm::FindWindowExW(hwnd, std::ptr::null_mut(), CLASS.as_ptr(), std::ptr::null()) }.is_null()
+}
+
+#[cfg(windows)]
+fn update_vodka_menu(hwnd: HWND, open: bool) {
+    if larp_hle::modules::gameinput::mouse::set_external_menu_open(open) != open {
+        // SAFETY: the window handles capture synchronization on its own thread.
+        unsafe { wm::PostMessageW(hwnd, wm::WM_NULL, 0, 0); }
     }
 }
 
@@ -65,6 +113,7 @@ pub fn watch_loop() {
 pub fn shutdown() {
     STOP_WATCH.store(true, Ordering::Release);
     HOST_F10_OPEN.store(false, Ordering::Release);
+    let _ = larp_hle::modules::gameinput::mouse::set_external_menu_open(false);
     RECAPTURE_PENDING.store(false, Ordering::Relaxed);
     let hwnd = SUBCLASSED_HWND.swap(0, Ordering::AcqRel) as HWND;
     let orig = ORIGINAL_WNDPROC.swap(0, Ordering::AcqRel);
@@ -99,7 +148,7 @@ fn install_subclass(hwnd: HWND) {
         // capture the mouse immediately so raw-input and stick minigames work
         // without requiring an extra click first.
         // SAFETY: querying foreground window handle.
-        if unsafe { wm::GetForegroundWindow() } == hwnd && !HOST_F10_OPEN.load(Ordering::Acquire) {
+        if unsafe { wm::GetForegroundWindow() } == hwnd && !host_f10_open() {
             let _ = larp_hle::modules::gameinput::mouse::set_capture(hwnd, true);
             larp_hle::modules::gameinput::mouse::reassert_raw_thread();
         }
@@ -117,7 +166,7 @@ unsafe extern "system" fn mod_wndproc(
 ) -> LRESULT {
     let orig = ORIGINAL_WNDPROC.load(Ordering::Acquire);
     if matches!(msg, wm::WM_KEYDOWN | wm::WM_KEYUP) && wparam == 0x74
-        && !HOST_F10_OPEN.load(Ordering::Acquire)
+        && (VODKA_HOST.load(Ordering::Acquire) || !host_f10_open())
     {
         if msg == wm::WM_KEYUP {
             crate::ui::open(hwnd);
@@ -127,6 +176,7 @@ unsafe extern "system" fn mod_wndproc(
     let destroyed = matches!(msg, wm::WM_DESTROY | wm::WM_NCDESTROY);
     if destroyed && SUBCLASSED_HWND.load(Ordering::Acquire) == hwnd as usize {
         HOST_F10_OPEN.store(false, Ordering::Release);
+        let _ = larp_hle::modules::gameinput::mouse::set_external_menu_open(false);
         RECAPTURE_PENDING.store(false, Ordering::Relaxed);
         if orig != 0 {
             // SAFETY: restoring the previous window procedure on teardown.
@@ -143,11 +193,21 @@ unsafe extern "system" fn mod_wndproc(
         let vk = (wparam & 0xFFFF) as u16;
         if vk == 0x79 {
             // VK_F10
-            let prev = HOST_F10_OPEN.load(Ordering::Acquire);
-            HOST_F10_OPEN.store(!prev, Ordering::Release);
-        } else if vk == 0x1B && HOST_F10_OPEN.load(Ordering::Acquire) {
+            let prev = host_f10_open();
+            if VODKA_HOST.load(Ordering::Acquire) {
+                update_vodka_menu(hwnd, !prev);
+            } else {
+                HOST_F10_OPEN.store(!prev, Ordering::Release);
+            }
+        } else if vk == 0x1B && host_f10_open()
+            && !(VODKA_HOST.load(Ordering::Acquire) && vodka_settings_child(hwnd))
+        {
             // VK_ESCAPE closes the host F10 overlay.
-            HOST_F10_OPEN.store(false, Ordering::Release);
+            if VODKA_HOST.load(Ordering::Acquire) {
+                update_vodka_menu(hwnd, false);
+            } else {
+                HOST_F10_OPEN.store(false, Ordering::Release);
+            }
         }
     }
 
@@ -169,7 +229,7 @@ unsafe extern "system" fn mod_wndproc(
     // handler so clicks inside Tequila's F10 menu never recapture the cursor or
     // get swallowed (especially after a live DLL hot-reload where this revision's
     // internal `settings::is_open()` is not driven by the host poll thread).
-    if HOST_F10_OPEN.load(Ordering::Acquire) && is_mouse_message(msg) {
+    if host_f10_open() && is_mouse_message(msg) {
         if msg == wm::WM_INPUT {
             // SAFETY: Win32 requires DefWindowProcW for WM_INPUT to release buffer.
             return unsafe { wm::DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -193,7 +253,7 @@ unsafe extern "system" fn mod_wndproc(
             && unsafe { wm::GetForegroundWindow() } == hwnd
         {
             RECAPTURE_PENDING.store(false, Ordering::Relaxed);
-            if !HOST_F10_OPEN.load(Ordering::Acquire) && !larp_hle::mapmouse::is_map_active() {
+            if !host_f10_open() && !larp_hle::mapmouse::is_map_active() {
                 larp_hle::modules::gameinput::mouse::set_capture(hwnd, true);
             }
         }
