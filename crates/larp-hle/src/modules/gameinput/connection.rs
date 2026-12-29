@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use larp_loader::callhook::{self, Regs};
 
-use super::{Device, FALLBACK, HUB, PADS, mouse};
+use super::{Device, DeviceInfo, FALLBACK, GAMEPAD_KIND, HUB, PADS, STATUS_CONNECTED, mouse};
 
 const SELECT_CALL: usize = 0x006a_ebb1;
 const SELECT: usize = 0x006a_ece0;
@@ -14,6 +14,11 @@ const COPY: usize = 0x0221_1310;
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static REPORTED: AtomicBool = AtomicBool::new(false);
+static USE_HOST_DEVICES: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn use_host_devices() {
+    USE_HOST_DEVICES.store(true, Ordering::Release);
+}
 
 #[repr(C)]
 struct DeviceRef {
@@ -77,16 +82,30 @@ unsafe extern "C" fn selected(_: u64, slot: *mut u64) {
     if selected { return; }
     // SAFETY: these are the same native array and count the original selector just traversed.
     let devices = unsafe { std::slice::from_raw_parts(context.devices, context.count) };
-    let connected = {
-        let state = HUB.state();
-        std::array::from_fn(|index| state.slots[index].connected)
+    let choice = if USE_HOST_DEVICES.load(Ordering::Acquire) {
+        devices.iter().enumerate().find_map(|(index, reference)| {
+            let device = reference.device;
+            if device.is_null() { return None; }
+            // SAFETY: the title's live device reference owns a GameInput device with this ABI.
+            let (info, status) = unsafe {
+                let vtable = *(device.cast::<*const *const ()>());
+                let info: extern "system" fn(*const Device) -> *const DeviceInfo = std::mem::transmute(*vtable.add(3));
+                let status: extern "system" fn(*const Device) -> u32 = std::mem::transmute(*vtable.add(4));
+                (info(device), status(device))
+            };
+            if info.is_null() || status & STATUS_CONNECTED == 0 { return None; }
+            // SAFETY: GameInput returns a device info record valid for the device's lifetime.
+            let kind = unsafe { (*info).supported_input };
+            (kind & GAMEPAD_KIND != 0).then_some((index, true))
+        })
+    } else {
+        let connected = {
+            let state = HUB.state();
+            std::array::from_fn(|index| state.slots[index].connected)
+        };
+        candidate(selected, enabled, devices.iter().map(|reference| HUB.index(reference.device)), &connected)
     };
-    let Some((index, fallback)) = candidate(
-        selected,
-        enabled,
-        devices.iter().map(|reference| HUB.index(reference.device)),
-        &connected,
-    ) else { return };
+    let Some((index, fallback)) = choice else { return };
     // The native caller only requests a selection for an unclaimed role, so existing ownership is left alone.
     // SAFETY: the hash-identified native copy constructor retains the SDK device and initialises its DeviceRef lock.
     unsafe {

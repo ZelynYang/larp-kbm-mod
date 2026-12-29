@@ -38,6 +38,7 @@ mod entry {
     static GAMEINPUT_IAT_BASE: AtomicUsize = AtomicUsize::new(0);
     static GAMEINPUT_IAT_RVA: AtomicU32 = AtomicU32::new(0);
     static GAMEINPUT_IAT_ORIG: AtomicUsize = AtomicUsize::new(0);
+    static HOST_BRIDGE_SETTER: AtomicUsize = AtomicUsize::new(0);
     static BOOTSTRAP_READY: AtomicBool = AtomicBool::new(false);
     static EARLY_MOD_LOAD: AtomicBool = AtomicBool::new(false);
 
@@ -51,6 +52,12 @@ mod entry {
         while !BOOTSTRAP_READY.load(Ordering::Acquire) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn larp_kbm_mod_init() -> u32 {
+        tequila_mod_init();
+        u32::from(HOST_BRIDGE_SETTER.load(Ordering::Acquire) != 0)
     }
 
     /// Tells Tequila's mod hot-reload host to keep this DLL mapped after
@@ -71,6 +78,12 @@ mod entry {
         native_pad::uninstall();
         larp_hle::modules::gameinput::mouse::stop_raw_thread();
         window::shutdown();
+        let setter = HOST_BRIDGE_SETTER.swap(0, Ordering::AcqRel);
+        if setter != 0 {
+            // SAFETY: the registered host runtime remains mapped throughout shutdown.
+            let set: unsafe extern "system" fn(usize) -> u32 = unsafe { std::mem::transmute(setter) };
+            unsafe { set(0) };
+        }
         let base = GAMEINPUT_IAT_BASE.swap(0, Ordering::AcqRel);
         let iat_rva = GAMEINPUT_IAT_RVA.swap(0, Ordering::AcqRel);
         let orig_iat = GAMEINPUT_IAT_ORIG.swap(0, Ordering::AcqRel);
@@ -183,6 +196,44 @@ mod entry {
         };
         size != 0 && info.State == MEM_COMMIT && info.Protect & PAGE_GUARD == 0
             && matches!(info.Protect & 0xff, PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
+    }
+
+    fn larp_more_better_host() -> bool {
+        let Ok(exe) = std::env::current_exe() else { return false };
+        if !exe.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.eq_ignore_ascii_case("larp.exe")) {
+            return false;
+        }
+        let Some(dir) = exe.parent() else { return false };
+        let Ok(runtime) = std::fs::read(dir.join("larp_runtime.dll")) else { return false };
+        let marker = b"loaded controls from lmb.toml";
+        runtime.windows(marker.len()).any(|window| window == marker)
+    }
+
+    fn host_bridge_setter() -> Option<unsafe extern "system" fn(usize) -> u32> {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+        let name: Vec<u16> = "larp_runtime.dll\0".encode_utf16().collect();
+        // SAFETY: the module name is NUL-terminated and remains alive for the query.
+        let module = unsafe { GetModuleHandleW(name.as_ptr()) };
+        if module.is_null() { return None; }
+        // SAFETY: the module is live and the export name is NUL-terminated.
+        let address = unsafe { GetProcAddress(module, b"larp_set_external_pad_callback\0".as_ptr()) }?;
+        // SAFETY: the named host export has this ABI.
+        Some(unsafe { std::mem::transmute(address) })
+    }
+
+    unsafe extern "system" fn sample_host_pad(flags: u32, out: *mut larp_hle::modules::gameinput::NativeDirectPad) -> i32 {
+        if out.is_null() { return 0; }
+        window::set_host_overlay_state(flags & 1 != 0);
+        let sample = std::panic::catch_unwind(|| larp_hle::modules::gameinput::sample_host_bridge(flags & 1 != 0, flags & 2 != 0, flags & 4 != 0));
+        match sample {
+            Ok(pad) => {
+                // SAFETY: the host provides writable storage for one pad state.
+                unsafe { out.write(pad) };
+                1
+            }
+            Err(_) => 0,
+        }
     }
 
     fn bootstrap() {
@@ -329,9 +380,15 @@ mod entry {
             set_env("LARP_MNK", "0");
             larp_hle::modules::gameinput::request_keyboard_pad_stays_connected();
         }
+        let larp_more_better = gameinput_iat_rva.is_some() && larp_more_better_host();
+        let bridge_setter = if larp_more_better { host_bridge_setter() } else { None };
+        if larp_more_better {
+            larp_hle::modules::gameinput::use_host_controller_selection();
+            boot_log("Larp-more-better detected; selecting controllers from the host input hub");
+        }
 
         // 2. Hijack the title's `GameInputCreate` IAT slot when present (Classic Larp/Vodka).
-        if let Some(iat_rva) = gameinput_iat_rva {
+        if let Some(iat_rva) = gameinput_iat_rva && bridge_setter.is_none() {
             let our_gameinput = larp_hle::modules::gameinput::GameInputCreate as *const () as usize;
             // SAFETY: `iat_rva` is the verified IAT slot for `GameInputCreate`.
             match unsafe { iat::write_iat_slot(title_img.base, iat_rva, our_gameinput) } {
@@ -411,6 +468,14 @@ mod entry {
             larp_game::prompts::hook::assume_hot_reload_ready();
         }
         larp_hle::modules::gameinput::install_dualsense_triggers();
+
+        if let Some(setter) = bridge_setter {
+            // SAFETY: the cooperating host retains this DLL for the process lifetime.
+            if unsafe { setter(sample_host_pad as *const () as usize) } != 0 {
+                HOST_BRIDGE_SETTER.store(setter as usize, Ordering::Release);
+                boot_log("Larp-more-better input bridge active");
+            }
+        }
 
         boot_log(&format!("direct-action KBM active (base {:#x})", title_img.base));
         BOOTSTRAP_READY.store(true, Ordering::Release);

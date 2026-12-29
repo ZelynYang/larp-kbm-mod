@@ -25,6 +25,8 @@ static STOP_WATCH: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static HOST_F10_OPEN: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
+static HOST_OVERLAY_MANAGED: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
 static RECAPTURE_PENDING: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static VODKA_HOST: AtomicBool = AtomicBool::new(false);
@@ -39,6 +41,12 @@ pub fn host_f10_open() -> bool {
     } else {
         HOST_F10_OPEN.load(Ordering::Acquire)
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn set_host_overlay_state(open: bool) {
+    HOST_OVERLAY_MANAGED.store(true, Ordering::Release);
+    HOST_F10_OPEN.store(open, Ordering::Release);
 }
 
 /// Returns whether `msg` is a mouse/cursor message that should not fall through
@@ -146,6 +154,7 @@ fn parse_toml_sensitivity(text: &str) -> Option<f32> {
 #[cfg(windows)]
 pub fn shutdown() {
     STOP_WATCH.store(true, Ordering::Release);
+    HOST_OVERLAY_MANAGED.store(false, Ordering::Release);
     HOST_F10_OPEN.store(false, Ordering::Release);
     let _ = larp_hle::modules::gameinput::mouse::set_external_menu_open(false);
     RECAPTURE_PENDING.store(false, Ordering::Relaxed);
@@ -223,7 +232,8 @@ unsafe extern "system" fn mod_wndproc(
     // Track whether the host's native F10 overlay is open so mouse events are
     // forwarded to the host while F10 is visible, and blocked from host mnk
     // during normal gameplay.
-    if matches!(msg, wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN) && (lparam & (1 << 30)) == 0 {
+    if !HOST_OVERLAY_MANAGED.load(Ordering::Acquire)
+        && matches!(msg, wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN) && (lparam & (1 << 30)) == 0 {
         let vk = (wparam & 0xFFFF) as u16;
         if vk == 0x79 {
             // VK_F10

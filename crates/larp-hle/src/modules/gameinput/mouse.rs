@@ -4018,6 +4018,7 @@ fn keep_clipped(hwnd: windows_sys::Win32::Foundation::HWND, force: bool) {
 pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) -> bool {
     let target = hwnd as usize;
     if capture {
+        if super::host_bridge_blocked() { return false; }
         if target == 0 {
             return false;
         }
@@ -4146,7 +4147,7 @@ pub(super) fn retake_after_release() {
     if hwnd == 0 || !mnk_enabled() {
         return;
     }
-    if menu_is_open() {
+    if menu_is_open() || super::host_bridge_blocked() {
         // Promote an F10 press observed before the poll thread opened the menu
         // even when no window message arrives while the menu is open.
         let _ = MENU_CAPTURE.compare_exchange(
@@ -4251,7 +4252,7 @@ fn sync_menu_capture(hwnd: windows_sys::Win32::Foundation::HWND) {
     SYNC_POSTED.store(false, Ordering::Release);
     let target = hwnd as usize;
     let wanted = ui::free_reason().is_some();
-    let elsewhere = menu_is_open() || crate::mapmouse::is_map_active();
+    let elsewhere = menu_is_open() || super::host_bridge_blocked() || crate::mapmouse::is_map_active();
     let usable = os_is_foreground(target) && super::maps_keys();
     match menu_capture(wanted, owns_capture(target), TITLE_MENU_RELEASED.load(Ordering::Relaxed), elsewhere, usable) {
         MenuCapture::LetGo => {
@@ -4313,7 +4314,7 @@ fn native_message(
         if message == wm::WM_LBUTTONDOWN
             && mnk_enabled()
             && !is_captured()
-            && !menu_is_open()
+            && !menu_is_open() && !super::host_bridge_blocked()
             && !crate::mapmouse::is_map_active()
             && super::maps_keys()
             && !crate::nativekbm::ui::wants_clicks()
@@ -4449,7 +4450,7 @@ pub fn handle_window_message(
     } else {
         crate::mapmouse::active_input_generation()
     };
-    let menu_open = menu_is_open();
+    let menu_open = menu_is_open() || super::host_bridge_blocked();
     if menu_open {
         if owns_capture(target) {
             set_capture(hwnd, false);
@@ -6058,7 +6059,7 @@ fn native_pad() -> PadState {
 
 /// The world map's clicks (`crate::mapmouse`): short presses of A, B, X, LB,
 /// RB and the triggers.
-fn apply_map_presses(buttons: &mut u32, left_trigger: &mut f32, right_trigger: &mut f32) {
+pub(super) fn apply_map_presses(buttons: &mut u32, left_trigger: &mut f32, right_trigger: &mut f32) {
     let map = crate::mapmouse::pad();
     for (pressed, bit) in [
         (map.a, A),

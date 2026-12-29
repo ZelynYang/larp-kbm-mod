@@ -1556,6 +1556,12 @@ pub(super) fn safe_entry_active() -> bool { SAFE_ENTRY.load(Ordering::Acquire) }
 static FOOT_SHOP: AtomicBool = AtomicBool::new(false);
 static VEHICLE_SHOP: AtomicBool = AtomicBool::new(false);
 static FRONTEND_MENU_MODE: AtomicU8 = AtomicU8::new(0);
+static HOST_MAP_INPUT_PRIORITY: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn enable_host_map_input_priority() {
+    HOST_MAP_INPUT_PRIORITY.store(true, Ordering::Release);
+}
+
 static FOOT_RADIO_MENU: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
@@ -2522,7 +2528,7 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
     }
     let Some(allowed) = sample(&HOST, keys, key_presses) else { return false };
     let (buttons, dx, dy, wheel) = mouse::action_motion();
-    let enabled = allowed && mouse::mnk_enabled();
+    let enabled = allowed && mouse::mnk_enabled() && !super::host_bridge_blocked();
     let arcade_selection = enabled && mouse::mouse_captured() && contexts.contains(&name_hash("OnFoot"))
         && contexts.contains(&0x3b23_f0a2) && contexts.contains(&0xf44a_b179)
         && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
@@ -3553,6 +3559,11 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
         for index in [397, 426] {
             if let Ok(position) = current.0.binary_search_by_key(&hashes[index], |&(hash, _)| hash) { current.0.remove(position); }
         }
+    }
+    if HOST_MAP_INPUT_PRIORITY.load(Ordering::Acquire) && on_map
+        && current.get(&hashes[434]).is_some_and(|value| *value > 0.0)
+    {
+        current.remove(hashes[526]);
     }
     transitions(previous, current, writes);
     true

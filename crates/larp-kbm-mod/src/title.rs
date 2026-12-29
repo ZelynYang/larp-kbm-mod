@@ -246,10 +246,10 @@ pub fn restore_conflicting_hooks(title: &TitleImage) -> usize {
     let mut restored = restore_conflicting_non_prompt_hooks(title);
 
     let key_prompts = larp_game::KNOWN_BUILDS[0].key_prompts;
-    if restore_code_site(
+    if restore_retail_bytes(
         title,
         key_prompts.class_lookup.0 as usize,
-        key_prompts.class_lookup_entry.len(),
+        key_prompts.class_lookup_entry,
     ) {
         restored += 1;
     }
@@ -283,10 +283,10 @@ pub fn restore_all_mod_hooks(title: &TitleImage) -> usize {
     }
     restored += restore_conflicting_non_prompt_hooks(title);
     let key_prompts = larp_game::KNOWN_BUILDS[0].key_prompts;
-    if restore_code_site(
+    if restore_retail_bytes(
         title,
         key_prompts.class_lookup.0 as usize,
-        key_prompts.class_lookup_entry.len(),
+        key_prompts.class_lookup_entry,
     ) {
         restored += 1;
     }

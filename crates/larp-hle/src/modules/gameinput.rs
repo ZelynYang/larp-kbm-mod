@@ -69,6 +69,12 @@ pub fn request_host_settings() {
     HOST_SETTINGS_REQUESTED.store(true, Ordering::Release);
 }
 
+/// Allows the direct-input selector to use connected host devices.
+pub fn use_host_controller_selection() {
+    connection::use_host_devices();
+    actions::enable_host_map_input_priority();
+}
+
 pub fn action_prompt_bindings() -> Vec<(u32, Vec<u32>)> { actions::prompt_bindings() }
 
 /// Index of the extra vehicle-menu action beyond `actions::CATALOG`.
@@ -117,6 +123,7 @@ pub fn validate_action_values(values: &[(usize, String)]) -> Result<(), String> 
 
 /// Direct-action pad state sampled for a host launcher that bypasses
 /// `GameInput.dll` (such as Tequila Native's `update_pad` engine hook).
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NativeDirectPad {
     pub buttons: u32,
@@ -126,6 +133,39 @@ pub struct NativeDirectPad {
     pub left_y: f32,
     pub right_x: f32,
     pub right_y: f32,
+}
+
+const _: () = assert!(size_of::<NativeDirectPad>() == 28);
+
+static HOST_BRIDGE_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn host_bridge_blocked() -> bool {
+    HOST_BRIDGE_BLOCKED.load(Ordering::Acquire)
+}
+
+/// Samples the keyboard mod's pad for a cooperating host input hub.
+#[cfg(windows)]
+pub fn sample_host_bridge(blocked: bool, physical_active: bool, playstation: bool) -> NativeDirectPad {
+    HOST_BRIDGE_BLOCKED.store(blocked, Ordering::Release);
+    if blocked {
+        mouse::retake_after_release();
+        actions::publish(&[], false);
+        return NativeDirectPad::default();
+    }
+    let keys = host::keys();
+    if !keys.is_empty() {
+        mouse::note_kbm_activity();
+        note_input(LastInput::KeyboardMouse);
+    } else if physical_active {
+        mouse::note_pad_activity();
+        note_input(if playstation { LastInput::PlayStationPad } else { LastInput::Pad });
+    }
+    let Some(mut pad) = sample_native_direct_pad() else {
+        actions::publish(&[], false);
+        return NativeDirectPad::default();
+    };
+    mouse::apply_map_presses(&mut pad.buttons, &mut pad.left_trigger, &mut pad.right_trigger);
+    pad
 }
 
 /// Builds the full direct-action `PadState` across every gameplay scene
