@@ -202,7 +202,7 @@ fn render(c: &Canvas, state: &State, width: i32, height: i32) {
     let count = format!("{} / {}", state.row + 1, rows.len());
     c.text(rect(width - MARGIN - 60, y, width - MARGIN, y + 28), &count, IVORY, 15, true, true);
     c.text(rect(MARGIN, height - 35, width - MARGIN, height - 8),
-        "Q / E Category   ·   Arrows Navigate   ·   Enter Change   ·   Delete Clear   ·   Esc Back",
+        "Q / E Category   ·   Arrows Navigate   ·   Enter Change   ·   Delete Clear   ·   F5 / Esc Close",
         IVORY, 15, true, false);
 }
 
