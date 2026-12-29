@@ -213,6 +213,83 @@ impl ImageInfo {
         })
     }
 
+    /// Parses PE32+ headers and sections without walking import/export/TLS tables.
+    ///
+    /// Used as a fallback for rebuilt native executables (such as LarpMoreBetter)
+    /// whose import directory lives in a separate section from its original ILT/name RVAs.
+    pub fn parse_without_imports(data: &[u8]) -> Result<Self, PeError> {
+        let kind = object::FileKind::parse(data)?;
+        if kind != object::FileKind::Pe64 {
+            return Err(PeError::Unsupported(format!(
+                "expected PE32+, found {kind:?}"
+            )));
+        }
+        let file = PeFile64::parse(data)?;
+        let nt = file.nt_headers();
+        let fh = nt.file_header();
+        let opt = nt.optional_header();
+
+        let machine = fh.machine.get(LE).0;
+        if machine != MACHINE_AMD64 {
+            return Err(PeError::Unsupported(format!(
+                "machine 0x{machine:04x} is not AMD64"
+            )));
+        }
+
+        let size_of_image = opt.size_of_image();
+        let entry_rva = opt.address_of_entry_point();
+        if entry_rva != 0 && entry_rva >= size_of_image {
+            return Err(PeError::Malformed(format!(
+                "entry point RVA {entry_rva:#x} is outside the image (SizeOfImage {size_of_image:#x})"
+            )));
+        }
+
+        let sections: Vec<SectionInfo> = file
+            .section_table()
+            .iter()
+            .map(|s| SectionInfo {
+                name: String::from_utf8_lossy(s.raw_name()).into_owned(),
+                rva: s.virtual_address.get(LE),
+                virtual_size: s.virtual_size.get(LE),
+                file_offset: s.pointer_to_raw_data.get(LE),
+                file_size: s.size_of_raw_data.get(LE),
+                characteristics: s.characteristics.get(LE).0,
+            })
+            .collect();
+        validate_section_ranges(&sections, size_of_image, data.len())?;
+
+        let dir_present = |index: usize| {
+            file.data_directory(index)
+                .is_some_and(|d| d.virtual_address.get(LE) != 0 && d.size.get(LE) != 0)
+        };
+
+        Ok(ImageInfo {
+            machine,
+            characteristics: fh.characteristics.get(LE).0,
+            timestamp: fh.time_date_stamp.get(LE),
+            subsystem: opt.subsystem().0,
+            dll_characteristics: opt.dll_characteristics().0,
+            image_base: opt.image_base(),
+            size_of_image,
+            entry_rva,
+            stack_reserve: opt.size_of_stack_reserve(),
+            stack_commit: opt.size_of_stack_commit(),
+            sections,
+            imports: Vec::new(),
+            delay_imports: Vec::new(),
+            exports: Vec::new(),
+            tls: None,
+            has_relocations: dir_present(dir::BASERELOC)
+                && !has_flag(
+                    fh.characteristics.get(LE).0,
+                    layout::file_flags::RELOCS_STRIPPED,
+                ),
+            has_exception_table: dir_present(dir::EXCEPTION),
+            has_load_config: dir_present(dir::LOAD_CONFIG),
+            codeview: None,
+        })
+    }
+
     pub fn is_dll(&self) -> bool {
         has_flag(self.characteristics, layout::file_flags::DLL)
     }

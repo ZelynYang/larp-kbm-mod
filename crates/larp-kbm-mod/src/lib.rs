@@ -136,6 +136,7 @@ mod entry {
                     set_env("LARP_PROMPTS", "0");
                 }
                 set_env("LARP_MOUSE_RAW_THREAD", "0");
+                set_env("LARP_RAWINPUT_THREAD", "0");
 
                 let _ = std::thread::Builder::new()
                     .name("larp-kbm-mod".into())
@@ -227,9 +228,12 @@ mod entry {
             }
         }
 
-        let deadline = Instant::now() + Duration::from_secs(120);
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(120);
+        let mut saw_title = prompts_installed_early;
         let (title_img, gameinput_iat_rva) = loop {
             if let Some(found) = title::find_title_module(self_mod) {
+                saw_title = true;
                 // SAFETY: `found.base` is the verified retail 1.0.2.1 title image.
                 let is_native = unsafe { native_pad::is_tequila_native(found.base) };
                 // SAFETY: `found.base..found.base + found.size` is the mapped title image.
@@ -251,11 +255,16 @@ mod entry {
                     break (found, bound_iat);
                 }
             }
-            if Instant::now() >= deadline {
+            // Only time out if no retail title image was ever mapped. Once the
+            // title image is present (e.g. Vodka-Continued / Tequila Native
+            // running multi-minute offline pipeline compilation before play),
+            // keep waiting at low frequency until host input hooks are placed.
+            if !saw_title && Instant::now() >= deadline {
                 boot_log("timed out waiting for retail title image");
                 return;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            let wait = if started.elapsed() >= Duration::from_secs(5) { 50 } else { 5 };
+            std::thread::sleep(Duration::from_millis(wait));
         };
 
         if reloading {

@@ -2495,6 +2495,17 @@ pub(crate) fn set_sensitivity(sens: f32) -> Result<PathBuf, String> {
     })
 }
 
+/// Applies a live sensitivity override from a host launcher's own config (e.g.
+/// LarpMoreBetter's `lmb.toml`) without rewriting `controls.ini`.
+pub fn apply_external_sensitivity(sens: f32) {
+    if !sens.is_finite() {
+        return;
+    }
+    let _ = load_config();
+    let clamped = sens.clamp(MIN_SENS, MAX_SENS);
+    SENS_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
 pub(crate) fn adjust_sensitivity(factor: f32) -> f32 {
     let cur = look_sensitivity();
     let next = (cur * factor).clamp(MIN_SENS, MAX_SENS);

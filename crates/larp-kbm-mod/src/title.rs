@@ -49,6 +49,21 @@ const CONFLICTING_CODE_SITES: &[(usize, usize)] = &[
     (0x007c_5ee1, 5),  // vehicle AUTO_CENTER_CALL_SITE
 ];
 
+/// Retail build 1.0.2.1 original bytes for hook sites that rebuilt native
+/// launchers (such as LarpMoreBetter) statically bake detours into on disk.
+const RETAIL_ORIGINAL_SITES: &[(usize, &[u8])] = &[
+    (0x00e4_e3d0, &[0x41, 0x57, 0x41, 0x56, 0x56]), // mousehook LOOK_PULL
+    (0x0232_2ea0, &[0x41, 0x57, 0x41, 0x56, 0x41]), // mapmouse MAP_UPDATE_ENTRY
+    (0x0232_2ec3, &[0xE8, 0x58, 0x11, 0x00, 0x00]), // mapmouse MAP_GET_CAM_SITE -> 0x0232_4020
+    (0x0232_3392, &[0xE8, 0x39, 0x13, 0x00, 0x00]), // mapmouse MAP_CENTER_CURSOR_SITE -> 0x0232_46d0
+    (0x0232_3df0, &[0x56, 0x57, 0x53, 0x48, 0x83]), // mapmouse MAP_BIND_INPUT
+    (0x0232_2a20, &[0x56, 0x48, 0x83, 0xec, 0x20]), // mapmouse MAP_UNBIND_INPUT
+    (0x0232_2dc0, &[0x56, 0x57, 0x48, 0x83, 0xec]), // mapmouse MAP_DTOR_ENTRY
+    (0x0232_470f, &[0xE8, 0x9C, 0x00, 0x00, 0x00]), // mapmouse MAP_SET_CURSOR_X_SITE -> 0x0232_47b0
+    (0x0059_2e7e, &[0xE8, 0x2D, 0xB0, 0x49, 0x00]), // mapmouse UI_BIND_FLOAT_SITE -> 0x00a2_deb0
+    (0x007c_5ee1, &[0xE8, 0x1A, 0x3A, 0x3A, 0x00]), // vehicle AUTO_CENTER_CALL_SITE -> 0x00b6_9900
+];
+
 /// A discovered, verified mapped title image in the current process.
 #[cfg(windows)]
 pub struct TitleImage {
@@ -175,7 +190,9 @@ pub fn find_title_module(self_module: HMODULE) -> Option<TitleImage> {
         let Ok(pe_bytes) = std::fs::read(&path) else {
             continue;
         };
-        let Ok(info) = ImageInfo::parse(&pe_bytes) else {
+        let Ok(info) =
+            ImageInfo::parse(&pe_bytes).or_else(|_| ImageInfo::parse_without_imports(&pe_bytes))
+        else {
             continue;
         };
         if !matches_retail_build_bytes(&pe_bytes, &info) {
@@ -210,6 +227,11 @@ pub fn restore_conflicting_non_prompt_hooks(title: &TitleImage) -> usize {
     let mut restored = 0usize;
     for &(rva, len) in CONFLICTING_CODE_SITES {
         if restore_code_site(title, rva, len) {
+            restored += 1;
+        }
+    }
+    for &(rva, retail) in RETAIL_ORIGINAL_SITES {
+        if restore_retail_bytes(title, rva, retail) {
             restored += 1;
         }
     }
@@ -300,6 +322,20 @@ fn restore_code_site(title: &TitleImage, rva: usize, len: usize) -> bool {
         return false;
     }
     write_executable_bytes(live_ptr, orig)
+}
+
+#[cfg(windows)]
+fn restore_retail_bytes(title: &TitleImage, rva: usize, retail: &[u8]) -> bool {
+    if rva + retail.len() > title.size {
+        return false;
+    }
+    let live_ptr = (title.base + rva) as *mut u8;
+    // SAFETY: verified RVA inside the mapped retail 1.0.2.1 title image.
+    let live = unsafe { std::slice::from_raw_parts(live_ptr, retail.len()) };
+    if live == retail {
+        return false;
+    }
+    write_executable_bytes(live_ptr, retail)
 }
 
 #[cfg(windows)]

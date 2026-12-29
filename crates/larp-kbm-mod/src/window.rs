@@ -53,12 +53,18 @@ pub fn is_mouse_message(msg: u32) -> bool {
     )
 }
 
-/// Polls for the game window and subclasses it (re-subclassing if recreated).
+/// Polls for the game window and subclasses it (re-subclassing if recreated),
+/// and syncs live sensitivity edits from host launcher configs (e.g. `lmb.toml`).
 #[cfg(windows)]
 pub fn watch_loop(vodka_host: bool) {
     VODKA_HOST.store(vodka_host, Ordering::Release);
     let mut had_settings_child = false;
     let mut f5_down = false;
+    let lmb_toml = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("lmb.toml")));
+    let mut last_lmb_mtime: Option<std::time::SystemTime> = None;
+    let mut tick: u32 = 0;
     while !STOP_WATCH.load(Ordering::Acquire) {
         if SUBCLASSED_HWND.load(Ordering::Acquire) == 0
             && let Some(hwnd) = find_game_window()
@@ -87,6 +93,20 @@ pub fn watch_loop(vodka_host: bool) {
             }
             had_settings_child = child;
         }
+        if tick % 5 == 0
+            && let Some(ref path) = lmb_toml
+            && let Ok(meta) = std::fs::metadata(path)
+            && let Ok(mtime) = meta.modified()
+            && last_lmb_mtime != Some(mtime)
+        {
+            last_lmb_mtime = Some(mtime);
+            if let Ok(text) = std::fs::read_to_string(path)
+                && let Some(sens) = parse_toml_sensitivity(&text)
+            {
+                larp_hle::modules::gameinput::mouse::apply_external_sensitivity(sens);
+            }
+        }
+        tick = tick.wrapping_add(1);
         std::thread::sleep(Duration::from_millis(if vodka_host { 10 } else { 50 }));
     }
 }
@@ -106,6 +126,20 @@ fn update_vodka_menu(hwnd: HWND, open: bool) {
         // SAFETY: the window handles capture synchronization on its own thread.
         unsafe { wm::PostMessageW(hwnd, wm::WM_NULL, 0, 0); }
     }
+}
+
+#[cfg(windows)]
+fn parse_toml_sensitivity(text: &str) -> Option<f32> {
+    for line in text.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == "sensitivity"
+            && let Ok(val) = v.trim().parse::<f32>()
+        {
+            return Some(val);
+        }
+    }
+    None
 }
 
 /// Stops the window watcher and restores the original `WNDPROC`.
@@ -150,8 +184,8 @@ fn install_subclass(hwnd: HWND) {
         // SAFETY: querying foreground window handle.
         if unsafe { wm::GetForegroundWindow() } == hwnd && !host_f10_open() {
             let _ = larp_hle::modules::gameinput::mouse::set_capture(hwnd, true);
-            larp_hle::modules::gameinput::mouse::reassert_raw_thread();
         }
+        larp_hle::modules::gameinput::mouse::reassert_raw_thread();
         crate::hints_overlay::ensure_started(hwnd);
         eprintln!("[larp-kbm-mod] subclassed game window {target:#x}");
     }
@@ -211,8 +245,9 @@ unsafe extern "system" fn mod_wndproc(
         }
     }
 
-    // Never let `mouse::handle_window_message` swallow F8 (used by host/mods
-    // such as the keybindings / trainer menu).
+    // Never let `mouse::handle_window_message` swallow F8 (used by host
+    // launchers such as Vodka's panel key or trainer menus; our own key
+    // binding editor is on F5).
     if matches!(msg, wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN | wm::WM_KEYUP | wm::WM_SYSKEYUP)
         && (wparam & 0xFFFF) == 0x77
     {
