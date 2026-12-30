@@ -22,7 +22,7 @@ No changes to the launcher executable are required.
 
 ## Configuration (`controls.ini`)
 
-- **F8 Key Bindings**: open the English binding editor. Use Q/E to change category, arrows to select a row and slot, Enter to capture a key or mouse input, Delete to clear, and Esc to cancel or close. Click a slot, Reset Row or Reset Category to use the page with the mouse. Changes save to `controls.ini` and refresh keyboard prompts live.
+- **In-game key binding editor (`F5`)**: press **`F5`** during gameplay (while the host `F10` menu is closed) to open or close the standalone English **Key Bindings** popup with HUD-matched keycaps and vector mouse icons; changes save directly to `controls.ini`.
 - **Custom keybindings**: edit `controls.ini` (see `docs/controls.example.ini`) placed either next to the DLL in `mods\`, in the launcher root folder, or via `LARP_CONTROLS_INI=<path>`. If no `controls.ini` is present, an existing Vodka/Tequila `bindings.ini` is translated automatically, or built-in PC defaults are used.
 - **Button prompts**: defaults to live auto-switching (PC keyboard/mouse prompts when using KBM, PlayStation/Nintendo/Xbox prompts when using a controller). Override with `LARP_PROMPTS=keys|playstation|nintendo|xbox|auto`.
 - **Host F10 menu**: native launcher `F10` / `F9` overlays continue to work normally; mouse input is automatically forwarded to the host while `F10` is open.

@@ -1556,6 +1556,12 @@ pub(super) fn safe_entry_active() -> bool { SAFE_ENTRY.load(Ordering::Acquire) }
 static FOOT_SHOP: AtomicBool = AtomicBool::new(false);
 static VEHICLE_SHOP: AtomicBool = AtomicBool::new(false);
 static FRONTEND_MENU_MODE: AtomicU8 = AtomicU8::new(0);
+static HOST_MAP_INPUT_PRIORITY: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn enable_host_map_input_priority() {
+    HOST_MAP_INPUT_PRIORITY.store(true, Ordering::Release);
+}
+
 static FOOT_RADIO_MENU: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
@@ -2522,7 +2528,7 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
     }
     let Some(allowed) = sample(&HOST, keys, key_presses) else { return false };
     let (buttons, dx, dy, wheel) = mouse::action_motion();
-    let enabled = allowed && mouse::mnk_enabled();
+    let enabled = allowed && mouse::mnk_enabled() && !super::host_bridge_blocked();
     let arcade_selection = enabled && mouse::mouse_captured() && contexts.contains(&name_hash("OnFoot"))
         && contexts.contains(&0x3b23_f0a2) && contexts.contains(&0xf44a_b179)
         && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
@@ -2790,6 +2796,9 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
     let cash_prompt = enabled && scene == Scene::Normal && contexts.contains(&name_hash("OnFoot"))
         && contexts.contains(&0x099f_0fed) && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
     larp_game::prompts::withdraw_prompt(withdraw || cash_prompt);
+    let cash_exit = cash_prompt && !contexts.contains(&0x495b_b41a)
+        && controls.state(hashes[425]) == 1 && controls.state(hashes[426]) == 1;
+    larp_game::prompts::cash_exit_prompt(cash_exit);
     let atm = enabled && contexts.contains(&name_hash("OnFoot")) && contexts.contains(&0x7685_4af7)
         && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
     larp_game::prompts::atm_prompt(atm);
@@ -2810,13 +2819,13 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
     let allow_dialog_cancel = PHOTO_DIALOG.with(|gate| gate.borrow_mut().allow_cancel(matches!(scene, Scene::PhotoDialog | Scene::FrontendDialog), escape_held));
     let confirm_held = mouse::bound_vk_held(keys, 0, 0x20);
     let allow_dialog_confirm = FRONTEND_CONFIRM.with(|gate| gate.borrow_mut().allow_cancel(scene == Scene::FrontendDialog, confirm_held));
-    let list_active = enabled && (contexts.contains(&0x495b_b41a) || contexts.contains(&0x099f_0fed))
+    let list_active = enabled && contexts.contains(&0x495b_b41a)
         && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
     let opening_or_confirm_held = mouse::bound_vk_held(keys, buttons, b'F')
         || mouse::bound_vk_held(keys, buttons, 0x20);
     let list_confirm = LIST_CONFIRM.with(|gate| gate.borrow_mut().allow_cancel(list_active, opening_or_confirm_held));
     LIST_CONFIRM_BLOCKED.store(!list_confirm, Ordering::Release);
-    let list_cancel_menu = list_active || (contexts.contains(&0x1daf_09ec) && contexts.contains(&0x495b_b41a));
+    let list_cancel_menu = list_active || (enabled && contexts.contains(&0x099f_0fed) && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673));
     let trunk_cancel = TRUNK_CANCEL.with(|gate| gate.borrow_mut().allow_cancel(list_cancel_menu, mouse::bound_vk_held(keys, 0, b'R')));
     TRUNK_CANCEL_BLOCKED.store(!trunk_cancel, Ordering::Release);
     let phone = scene == Scene::Phone;
@@ -3553,6 +3562,15 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
         for index in [397, 426] {
             if let Ok(position) = current.0.binary_search_by_key(&hashes[index], |&(hash, _)| hash) { current.0.remove(position); }
         }
+    }
+    if HOST_MAP_INPUT_PRIORITY.load(Ordering::Acquire) && on_map
+        && current.get(&hashes[434]).is_some_and(|value| *value > 0.0)
+    {
+        current.remove(hashes[526]);
+    }
+    if cash_exit {
+        if mouse::bound_vk_held(keys, buttons, b'R') { current.insert(hashes[426], 1.0); }
+        else if mouse::bound_vk_held(keys, buttons, 0x1b) { current.remove(hashes[426]); }
     }
     transitions(previous, current, writes);
     true

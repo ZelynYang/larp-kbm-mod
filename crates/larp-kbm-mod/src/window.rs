@@ -24,6 +24,8 @@ static ORIGINAL_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 static STOP_WATCH: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static HOST_F10_OPEN: AtomicBool = AtomicBool::new(false);
+#[cfg(all(windows, feature = "host-lmb"))]
+static HOST_OVERLAY_MANAGED: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static RECAPTURE_PENDING: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
@@ -41,6 +43,24 @@ pub fn host_f10_open() -> bool {
     }
 }
 
+#[cfg(all(windows, feature = "host-lmb"))]
+pub(crate) fn set_host_overlay_state(open: bool) {
+    HOST_OVERLAY_MANAGED.store(true, Ordering::Release);
+    HOST_F10_OPEN.store(open, Ordering::Release);
+}
+
+#[cfg(windows)]
+fn host_overlay_managed() -> bool {
+    #[cfg(feature = "host-lmb")]
+    {
+        HOST_OVERLAY_MANAGED.load(Ordering::Acquire)
+    }
+    #[cfg(not(feature = "host-lmb"))]
+    {
+        false
+    }
+}
+
 /// Returns whether `msg` is a mouse/cursor message that should not fall through
 /// to the host launcher's older `mnk::window_message` handler.
 pub fn is_mouse_message(msg: u32) -> bool {
@@ -53,18 +73,30 @@ pub fn is_mouse_message(msg: u32) -> bool {
     )
 }
 
-/// Polls for the game window and subclasses it (re-subclassing if recreated).
+/// Polls for the game window and subclasses it (re-subclassing if recreated),
+/// and syncs live sensitivity edits from host launcher configs when enabled.
 #[cfg(windows)]
 pub fn watch_loop(vodka_host: bool) {
     VODKA_HOST.store(vodka_host, Ordering::Release);
+    #[cfg(feature = "host-vodka")]
     let mut had_settings_child = false;
+    #[cfg(feature = "host-vodka")]
     let mut f5_down = false;
+    #[cfg(feature = "host-lmb")]
+    let lmb_toml = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("lmb.toml")));
+    #[cfg(feature = "host-lmb")]
+    let mut last_lmb_mtime: Option<std::time::SystemTime> = None;
+    #[cfg(feature = "host-lmb")]
+    let mut tick: u32 = 0;
     while !STOP_WATCH.load(Ordering::Acquire) {
         if SUBCLASSED_HWND.load(Ordering::Acquire) == 0
             && let Some(hwnd) = find_game_window()
         {
             install_subclass(hwnd);
         }
+        #[cfg(feature = "host-vodka")]
         if vodka_host {
             let hwnd = SUBCLASSED_HWND.load(Ordering::Acquire) as HWND;
             let child = !hwnd.is_null() && vodka_settings_child(hwnd);
@@ -87,11 +119,28 @@ pub fn watch_loop(vodka_host: bool) {
             }
             had_settings_child = child;
         }
+        #[cfg(feature = "host-lmb")]
+        {
+            if tick % 5 == 0
+                && let Some(ref path) = lmb_toml
+                && let Ok(meta) = std::fs::metadata(path)
+                && let Ok(mtime) = meta.modified()
+                && last_lmb_mtime != Some(mtime)
+            {
+                last_lmb_mtime = Some(mtime);
+                if let Ok(text) = std::fs::read_to_string(path)
+                    && let Some(sens) = parse_toml_sensitivity(&text)
+                {
+                    larp_hle::modules::gameinput::mouse::apply_external_sensitivity(sens);
+                }
+            }
+            tick = tick.wrapping_add(1);
+        }
         std::thread::sleep(Duration::from_millis(if vodka_host { 10 } else { 50 }));
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "host-vodka"))]
 fn vodka_settings_child(hwnd: HWND) -> bool {
     const CLASS: &[u16] = &[
         86, 111, 100, 107, 97, 83, 101, 116, 116, 105, 110, 103, 115, 73, 110, 112, 117, 116, 0,
@@ -100,7 +149,7 @@ fn vodka_settings_child(hwnd: HWND) -> bool {
     !unsafe { wm::FindWindowExW(hwnd, std::ptr::null_mut(), CLASS.as_ptr(), std::ptr::null()) }.is_null()
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "host-vodka"))]
 fn update_vodka_menu(hwnd: HWND, open: bool) {
     if larp_hle::modules::gameinput::mouse::set_external_menu_open(open) != open {
         // SAFETY: the window handles capture synchronization on its own thread.
@@ -108,10 +157,26 @@ fn update_vodka_menu(hwnd: HWND, open: bool) {
     }
 }
 
+#[cfg(all(windows, feature = "host-lmb"))]
+fn parse_toml_sensitivity(text: &str) -> Option<f32> {
+    for line in text.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == "sensitivity"
+            && let Ok(val) = v.trim().parse::<f32>()
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
 /// Stops the window watcher and restores the original `WNDPROC`.
-#[cfg(windows)]
+#[cfg(all(windows, feature = "host-tequila"))]
 pub fn shutdown() {
     STOP_WATCH.store(true, Ordering::Release);
+    #[cfg(feature = "host-lmb")]
+    HOST_OVERLAY_MANAGED.store(false, Ordering::Release);
     HOST_F10_OPEN.store(false, Ordering::Release);
     let _ = larp_hle::modules::gameinput::mouse::set_external_menu_open(false);
     RECAPTURE_PENDING.store(false, Ordering::Relaxed);
@@ -150,8 +215,8 @@ fn install_subclass(hwnd: HWND) {
         // SAFETY: querying foreground window handle.
         if unsafe { wm::GetForegroundWindow() } == hwnd && !host_f10_open() {
             let _ = larp_hle::modules::gameinput::mouse::set_capture(hwnd, true);
-            larp_hle::modules::gameinput::mouse::reassert_raw_thread();
         }
+        larp_hle::modules::gameinput::mouse::reassert_raw_thread();
         crate::hints_overlay::ensure_started(hwnd);
         eprintln!("[larp-kbm-mod] subclassed game window {target:#x}");
     }
@@ -189,30 +254,37 @@ unsafe extern "system" fn mod_wndproc(
     // Track whether the host's native F10 overlay is open so mouse events are
     // forwarded to the host while F10 is visible, and blocked from host mnk
     // during normal gameplay.
-    if matches!(msg, wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN) && (lparam & (1 << 30)) == 0 {
+    if !host_overlay_managed()
+        && matches!(msg, wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN) && (lparam & (1 << 30)) == 0 {
         let vk = (wparam & 0xFFFF) as u16;
         if vk == 0x79 {
             // VK_F10
             let prev = host_f10_open();
+            #[cfg(feature = "host-vodka")]
             if VODKA_HOST.load(Ordering::Acquire) {
                 update_vodka_menu(hwnd, !prev);
             } else {
                 HOST_F10_OPEN.store(!prev, Ordering::Release);
             }
-        } else if vk == 0x1B && host_f10_open()
-            && !(VODKA_HOST.load(Ordering::Acquire) && vodka_settings_child(hwnd))
-        {
-            // VK_ESCAPE closes the host F10 overlay.
+            #[cfg(not(feature = "host-vodka"))]
+            HOST_F10_OPEN.store(!prev, Ordering::Release);
+        } else if vk == 0x1B && host_f10_open() {
+            #[cfg(feature = "host-vodka")]
             if VODKA_HOST.load(Ordering::Acquire) {
-                update_vodka_menu(hwnd, false);
+                if !vodka_settings_child(hwnd) {
+                    update_vodka_menu(hwnd, false);
+                }
             } else {
                 HOST_F10_OPEN.store(false, Ordering::Release);
             }
+            #[cfg(not(feature = "host-vodka"))]
+            HOST_F10_OPEN.store(false, Ordering::Release);
         }
     }
 
-    // Never let `mouse::handle_window_message` swallow F8 (used by host/mods
-    // such as the keybindings / trainer menu).
+    // Never let `mouse::handle_window_message` swallow F8 (used by host
+    // launchers such as Vodka's panel key or trainer menus; our own key
+    // binding editor is on F5).
     if matches!(msg, wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN | wm::WM_KEYUP | wm::WM_SYSKEYUP)
         && (wparam & 0xFFFF) == 0x77
     {
