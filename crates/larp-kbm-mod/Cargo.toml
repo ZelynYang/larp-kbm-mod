@@ -11,6 +11,12 @@ publish.workspace = true
 name = "larp_direct_action_kbm"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["host-lmb", "host-vodka", "host-tequila"]
+host-lmb = []
+host-vodka = []
+host-tequila = []
+
 [dependencies]
 larp-core.workspace = true
 larp-game.workspace = true

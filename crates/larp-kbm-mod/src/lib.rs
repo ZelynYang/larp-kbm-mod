@@ -8,7 +8,9 @@
 //! Set `LARP_KBM_MOD=0` to disable this mod without removing the DLL.
 
 pub mod hints_overlay;
+#[cfg(any(feature = "host-lmb", feature = "host-vodka"))]
 pub mod iat;
+#[cfg(any(feature = "host-tequila", feature = "host-vodka"))]
 pub mod native_pad;
 pub mod prompts;
 pub mod title;
@@ -16,53 +18,85 @@ pub mod window;
 #[cfg(windows)]
 mod ui;
 
+/// Compile-time host profile identifier logged on startup.
+pub const fn host_profile() -> &'static str {
+    match (
+        cfg!(feature = "host-lmb"),
+        cfg!(feature = "host-vodka"),
+        cfg!(feature = "host-tequila"),
+    ) {
+        (true, false, false) => "lmb",
+        (false, true, false) => "vodka",
+        (false, false, true) => "tequila",
+        _ => "multi",
+    }
+}
+
 #[cfg(windows)]
 mod entry {
     use std::ffi::{OsString, c_void};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::PathBuf;
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+    #[cfg(any(feature = "host-lmb", feature = "host-vodka"))]
+    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::HMODULE;
     use windows_sys::core::BOOL;
 
-    use crate::{iat, native_pad, prompts, title, window};
+    #[cfg(any(feature = "host-lmb", feature = "host-vodka"))]
+    use crate::iat;
+    #[cfg(any(feature = "host-tequila", feature = "host-vodka"))]
+    use crate::native_pad;
+    use crate::{prompts, title, window};
 
     const DLL_PROCESS_ATTACH: u32 = 1;
     const DLL_PROCESS_DETACH: u32 = 0;
 
     static SELF_MODULE: AtomicUsize = AtomicUsize::new(0);
     static SAVED_PROMPTS: OnceLock<Option<String>> = OnceLock::new();
+    #[cfg(any(feature = "host-lmb", feature = "host-vodka"))]
     static GAMEINPUT_IAT_BASE: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(any(feature = "host-lmb", feature = "host-vodka"))]
     static GAMEINPUT_IAT_RVA: AtomicU32 = AtomicU32::new(0);
+    #[cfg(any(feature = "host-lmb", feature = "host-vodka"))]
     static GAMEINPUT_IAT_ORIG: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(feature = "host-lmb")]
     static HOST_BRIDGE_SETTER: AtomicUsize = AtomicUsize::new(0);
     static BOOTSTRAP_READY: AtomicBool = AtomicBool::new(false);
     static EARLY_MOD_LOAD: AtomicBool = AtomicBool::new(false);
 
-    /// Called by Tequila's mod loader immediately after `LoadLibraryW` (outside
-    /// the OS loader lock and before the title main thread starts). Waits for
-    /// `bootstrap()` to finish restoring host hooks and installing direct-action
-    /// KBM + prompt hooks so the boot screen never races with stock host prompts.
-    #[unsafe(no_mangle)]
-    pub extern "system" fn tequila_mod_init() {
+    #[cfg(any(feature = "host-tequila", feature = "host-lmb"))]
+    fn wait_for_bootstrap() {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !BOOTSTRAP_READY.load(Ordering::Acquire) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
 
+    /// Called by Tequila's mod loader immediately after `LoadLibraryW` (outside
+    /// the OS loader lock and before the title main thread starts). Waits for
+    /// `bootstrap()` to finish restoring host hooks and installing direct-action
+    /// KBM + prompt hooks so the boot screen never races with stock host prompts.
+    #[cfg(feature = "host-tequila")]
+    #[unsafe(no_mangle)]
+    pub extern "system" fn tequila_mod_init() {
+        wait_for_bootstrap();
+    }
+
+    #[cfg(feature = "host-lmb")]
     #[unsafe(no_mangle)]
     pub extern "system" fn larp_kbm_mod_init() -> u32 {
-        tequila_mod_init();
+        wait_for_bootstrap();
         u32::from(HOST_BRIDGE_SETTER.load(Ordering::Acquire) != 0)
     }
 
     /// Tells Tequila's mod hot-reload host to keep this DLL mapped after
     /// `tequila_mod_shutdown` so any live `IGameInput*` COM vtable pointer
     /// held by the title never faults while the newer revision takes over hooks.
+    #[cfg(feature = "host-tequila")]
     #[unsafe(no_mangle)]
     pub extern "system" fn tequila_mod_keep_mapped() -> u32 {
         1
@@ -70,6 +104,7 @@ mod entry {
 
     /// Cleanly tears down window subclassing, F10 overlay, IAT hook, and all
     /// patched title code sites before a newer revision of this DLL loads.
+    #[cfg(feature = "host-tequila")]
     #[unsafe(no_mangle)]
     pub extern "system" fn tequila_mod_shutdown() {
         set_env("LARP_KBM_MOD_RELOADING", "1");
@@ -78,18 +113,25 @@ mod entry {
         native_pad::uninstall();
         larp_hle::modules::gameinput::mouse::stop_raw_thread();
         window::shutdown();
-        let setter = HOST_BRIDGE_SETTER.swap(0, Ordering::AcqRel);
-        if setter != 0 {
-            // SAFETY: the registered host runtime remains mapped throughout shutdown.
-            let set: unsafe extern "system" fn(usize) -> u32 = unsafe { std::mem::transmute(setter) };
-            unsafe { set(0) };
+        #[cfg(feature = "host-lmb")]
+        {
+            let setter = HOST_BRIDGE_SETTER.swap(0, Ordering::AcqRel);
+            if setter != 0 {
+                // SAFETY: the registered host runtime remains mapped throughout shutdown.
+                let set: unsafe extern "system" fn(usize) -> u32 =
+                    unsafe { std::mem::transmute(setter) };
+                unsafe { set(0) };
+            }
         }
-        let base = GAMEINPUT_IAT_BASE.swap(0, Ordering::AcqRel);
-        let iat_rva = GAMEINPUT_IAT_RVA.swap(0, Ordering::AcqRel);
-        let orig_iat = GAMEINPUT_IAT_ORIG.swap(0, Ordering::AcqRel);
-        if base != 0 && iat_rva != 0 && orig_iat != 0 {
-            // SAFETY: restoring the previously saved `GameInputCreate` IAT slot.
-            let _ = unsafe { iat::write_iat_slot(base, iat_rva, orig_iat) };
+        #[cfg(any(feature = "host-lmb", feature = "host-vodka"))]
+        {
+            let base = GAMEINPUT_IAT_BASE.swap(0, Ordering::AcqRel);
+            let iat_rva = GAMEINPUT_IAT_RVA.swap(0, Ordering::AcqRel);
+            let orig_iat = GAMEINPUT_IAT_ORIG.swap(0, Ordering::AcqRel);
+            if base != 0 && iat_rva != 0 && orig_iat != 0 {
+                // SAFETY: restoring the previously saved `GameInputCreate` IAT slot.
+                let _ = unsafe { iat::write_iat_slot(base, iat_rva, orig_iat) };
+            }
         }
         let self_mod = SELF_MODULE.load(Ordering::Acquire) as HMODULE;
         if let Some(title_img) = title::find_title_module(self_mod) {
@@ -171,6 +213,7 @@ mod entry {
         eprintln!("[larp-kbm-mod] {msg}");
     }
 
+    #[cfg(feature = "host-vodka")]
     fn legacy_vodka_host() -> bool {
         let Ok(exe) = std::env::current_exe() else { return false };
         let Some(name) = exe.file_name().and_then(|n| n.to_str()) else { return false };
@@ -184,6 +227,7 @@ mod entry {
         bytes.windows(marker.len()).any(|window| window == marker)
     }
 
+    #[cfg(feature = "host-vodka")]
     fn executable_address(address: usize) -> bool {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ,
@@ -198,6 +242,7 @@ mod entry {
             && matches!(info.Protect & 0xff, PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
     }
 
+    #[cfg(feature = "host-lmb")]
     fn larp_more_better_host() -> bool {
         let Ok(exe) = std::env::current_exe() else { return false };
         if !exe.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.eq_ignore_ascii_case("larp.exe")) {
@@ -209,6 +254,7 @@ mod entry {
         runtime.windows(marker.len()).any(|window| window == marker)
     }
 
+    #[cfg(feature = "host-lmb")]
     fn host_bridge_setter() -> Option<unsafe extern "system" fn(usize) -> u32> {
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
@@ -222,6 +268,7 @@ mod entry {
         Some(unsafe { std::mem::transmute(address) })
     }
 
+    #[cfg(feature = "host-lmb")]
     unsafe extern "system" fn sample_host_pad(flags: u32, out: *mut larp_hle::modules::gameinput::NativeDirectPad) -> i32 {
         if out.is_null() { return 0; }
         window::set_host_overlay_state(flags & 1 != 0);
@@ -238,16 +285,30 @@ mod entry {
 
     fn bootstrap() {
         let self_mod = SELF_MODULE.load(Ordering::Acquire) as HMODULE;
-        boot_log(&format!("bootstrap start mod={:#x}", self_mod as usize));
+        boot_log(&format!(
+            "bootstrap start profile={} mod={:#x}",
+            crate::host_profile(),
+            self_mod as usize
+        ));
         configure_controls_ini(self_mod);
 
+        #[cfg(feature = "host-tequila")]
         let reloading = read_env("LARP_KBM_MOD_RELOADING").as_deref() == Some("1");
+        #[cfg(not(feature = "host-tequila"))]
+        let reloading = false;
+        #[cfg(feature = "host-vodka")]
         let legacy_vodka = EARLY_MOD_LOAD.load(Ordering::Acquire) && !reloading && legacy_vodka_host();
+        #[cfg(not(feature = "host-vodka"))]
+        let legacy_vodka = false;
+        #[cfg(feature = "host-vodka")]
         if legacy_vodka {
             boot_log("legacy Vodka host detected; installing before the title starts");
         }
         let saved_prompts = SAVED_PROMPTS.get().and_then(|v| v.as_deref());
+        #[cfg(feature = "host-tequila")]
         let mut prompts_installed_early = false;
+        #[cfg(not(feature = "host-tequila"))]
+        let prompts_installed_early = false;
 
         // On Tequila Native cold start (`start.rs:200`), `mods::load_mods()` runs
         // BEFORE `tequila_input::install` and BEFORE any title thread exists.
@@ -256,12 +317,22 @@ mod entry {
         // and unblocking `tequila_mod_init()` guarantees EVERY Scaleform movie
         // (including `pause_menu` and `hud_quick_select`) gets our rewritten
         // `input_icons.gfx`, while eliminating the 5 s `tequila_mod_init` stall.
+        #[cfg(feature = "host-tequila")]
         if !reloading && let Some(early_title) = title::find_title_module(self_mod) {
-            // SAFETY: `early_title.base..+size` is the mapped retail title image.
-            let image_slice = unsafe {
-                std::slice::from_raw_parts(early_title.base as *const u8, early_title.size)
+            let has_named_gi = {
+                #[cfg(any(feature = "host-lmb", feature = "host-vodka"))]
+                {
+                    // SAFETY: `early_title.base..+size` is the mapped retail title image.
+                    let image_slice = unsafe {
+                        std::slice::from_raw_parts(early_title.base as *const u8, early_title.size)
+                    };
+                    iat::find_import_iat_rva(image_slice, "GameInputCreate").is_some()
+                }
+                #[cfg(not(any(feature = "host-lmb", feature = "host-vodka")))]
+                {
+                    false
+                }
             };
-            let has_named_gi = iat::find_import_iat_rva(image_slice, "GameInputCreate").is_some();
             if !has_named_gi && !title::host_already_hooked_direct_actions(&early_title) {
                 set_env("LARP_CONTROLS", "direct");
                 set_env("LARP_MNK", "1");
@@ -285,19 +356,39 @@ mod entry {
         let (title_img, gameinput_iat_rva) = loop {
             if let Some(found) = title::find_title_module(self_mod) {
                 saw_title = true;
-                // SAFETY: `found.base` is the verified retail 1.0.2.1 title image.
-                let is_native = unsafe { native_pad::is_tequila_native(found.base) };
-                // SAFETY: `found.base..found.base + found.size` is the mapped title image.
-                let image_slice = unsafe {
-                    std::slice::from_raw_parts(found.base as *const u8, found.size)
+                let is_native = {
+                    #[cfg(any(feature = "host-tequila", feature = "host-vodka"))]
+                    {
+                        // SAFETY: `found.base` is the verified retail 1.0.2.1 title image.
+                        unsafe { native_pad::is_tequila_native(found.base) }
+                    }
+                    #[cfg(not(any(feature = "host-tequila", feature = "host-vodka")))]
+                    {
+                        false
+                    }
                 };
-                let bound_iat = iat::find_import_iat_rva(image_slice, "GameInputCreate").filter(
-                    |&rva| {
-                        // SAFETY: `rva` was validated to lie inside the mapped image.
-                        let address = unsafe { iat::read_iat_slot(found.base, rva) };
-                        if legacy_vodka { executable_address(address) } else { address != 0 }
-                    },
-                );
+                let bound_iat: Option<u32> = {
+                    #[cfg(any(feature = "host-lmb", feature = "host-vodka"))]
+                    {
+                        // SAFETY: `found.base..found.base + found.size` is the mapped title image.
+                        let image_slice = unsafe {
+                            std::slice::from_raw_parts(found.base as *const u8, found.size)
+                        };
+                        iat::find_import_iat_rva(image_slice, "GameInputCreate").filter(|&rva| {
+                            // SAFETY: `rva` was validated to lie inside the mapped image.
+                            let address = unsafe { iat::read_iat_slot(found.base, rva) };
+                            #[cfg(feature = "host-vodka")]
+                            if legacy_vodka {
+                                return executable_address(address);
+                            }
+                            address != 0
+                        })
+                    }
+                    #[cfg(not(any(feature = "host-lmb", feature = "host-vodka")))]
+                    {
+                        None
+                    }
+                };
                 if is_native || bound_iat.is_some() {
                     boot_log(&format!(
                         "found title base={:#x} is_tequila_native={is_native} iat={bound_iat:?}",
@@ -319,10 +410,14 @@ mod entry {
         };
 
         if reloading {
-            set_env("LARP_KBM_MOD_RELOADING", "0");
-            let restored = title::restore_all_mod_hooks(&title_img);
-            boot_log(&format!("hot-reload takeover: restored {restored} hook site(s)"));
+            #[cfg(feature = "host-tequila")]
+            {
+                set_env("LARP_KBM_MOD_RELOADING", "0");
+                let restored = title::restore_all_mod_hooks(&title_img);
+                boot_log(&format!("hot-reload takeover: restored {restored} hook site(s)"));
+            }
         } else {
+            #[cfg(any(feature = "host-tequila", feature = "host-vodka"))]
             if gameinput_iat_rva.is_none() {
                 // Wait briefly for `tequila_input::install` to finish placing
                 // `mouselook`/`vehicle`/`native_actions` (`0x0223_2ff0` is last).
@@ -380,44 +475,60 @@ mod entry {
             set_env("LARP_MNK", "0");
             larp_hle::modules::gameinput::request_keyboard_pad_stays_connected();
         }
-        let larp_more_better = gameinput_iat_rva.is_some() && larp_more_better_host();
-        let bridge_setter = if larp_more_better { host_bridge_setter() } else { None };
-        if larp_more_better {
-            larp_hle::modules::gameinput::use_host_controller_selection();
-            boot_log("Larp-more-better detected; selecting controllers from the host input hub");
-        }
 
-        // 2. Hijack the title's `GameInputCreate` IAT slot when present (Classic Larp/Vodka).
-        if let Some(iat_rva) = gameinput_iat_rva && bridge_setter.is_none() {
-            let our_gameinput = larp_hle::modules::gameinput::GameInputCreate as *const () as usize;
-            // SAFETY: `iat_rva` is the verified IAT slot for `GameInputCreate`.
-            match unsafe { iat::write_iat_slot(title_img.base, iat_rva, our_gameinput) } {
-                Ok(prev) => {
-                    GAMEINPUT_IAT_BASE.store(title_img.base, Ordering::Release);
-                    GAMEINPUT_IAT_RVA.store(iat_rva, Ordering::Release);
-                    GAMEINPUT_IAT_ORIG.store(prev, Ordering::Release);
-                    boot_log(&format!("GameInputCreate IAT {iat_rva:#x} hooked (prev {prev:#x})"));
-                    if prev != 0
-                        && prev <= isize::MAX as usize
-                        && prev != our_gameinput
-                        && read_env("LARP_KBM_MOD_HOST_GI_INIT").as_deref() != Some("1")
-                    {
-                        set_env("LARP_KBM_MOD_HOST_GI_INIT", "1");
-                        type HostGameInputCreate = unsafe extern "system" fn(*mut *const c_void) -> i32;
-                        let mut host_obj: *const c_void = std::ptr::null();
-                        // SAFETY: `prev` is the host launcher's original GameInputCreate pointer.
-                        let host_fn: HostGameInputCreate = unsafe { std::mem::transmute(prev) };
-                        let hr = unsafe { host_fn(&mut host_obj) };
-                        boot_log(&format!("initialized host GameInput hub for F10/F9 (hr={hr:#x})"));
+        #[cfg(feature = "host-lmb")]
+        let bridge_setter = {
+            let larp_more_better = gameinput_iat_rva.is_some() && larp_more_better_host();
+            let setter = if larp_more_better { host_bridge_setter() } else { None };
+            if larp_more_better {
+                larp_hle::modules::gameinput::use_host_controller_selection();
+                boot_log("Larp-more-better detected; selecting controllers from the host input hub");
+            }
+            setter
+        };
+
+        // 2. Hijack the title's `GameInputCreate` IAT slot when present (Classic Larp/Vodka
+        //    or older LMB without `larp_set_external_pad_callback`).
+        #[cfg(any(feature = "host-lmb", feature = "host-vodka"))]
+        {
+            #[cfg(feature = "host-lmb")]
+            let use_host_bridge = bridge_setter.is_some();
+            #[cfg(not(feature = "host-lmb"))]
+            let use_host_bridge = false;
+            if let Some(iat_rva) = gameinput_iat_rva && !use_host_bridge {
+                let our_gameinput = larp_hle::modules::gameinput::GameInputCreate as *const () as usize;
+                // SAFETY: `iat_rva` is the verified IAT slot for `GameInputCreate`.
+                match unsafe { iat::write_iat_slot(title_img.base, iat_rva, our_gameinput) } {
+                    Ok(prev) => {
+                        GAMEINPUT_IAT_BASE.store(title_img.base, Ordering::Release);
+                        GAMEINPUT_IAT_RVA.store(iat_rva, Ordering::Release);
+                        GAMEINPUT_IAT_ORIG.store(prev, Ordering::Release);
+                        boot_log(&format!("GameInputCreate IAT {iat_rva:#x} hooked (prev {prev:#x})"));
+                        if prev != 0
+                            && prev <= isize::MAX as usize
+                            && prev != our_gameinput
+                            && read_env("LARP_KBM_MOD_HOST_GI_INIT").as_deref() != Some("1")
+                        {
+                            set_env("LARP_KBM_MOD_HOST_GI_INIT", "1");
+                            set_env("LARP_MNK", "0");
+                            type HostGameInputCreate = unsafe extern "system" fn(*mut *const c_void) -> i32;
+                            let mut host_obj: *const c_void = std::ptr::null();
+                            // SAFETY: `prev` is the host launcher's original GameInputCreate pointer.
+                            let host_fn: HostGameInputCreate = unsafe { std::mem::transmute(prev) };
+                            let hr = unsafe { host_fn(&mut host_obj) };
+                            boot_log(&format!("initialized host GameInput hub for F10/F9 (hr={hr:#x})"));
+                        }
                     }
-                }
-                Err(err) => {
-                    boot_log(&format!("failed to hook GameInputCreate IAT: {err}"));
-                    BOOTSTRAP_READY.store(true, Ordering::Release);
-                    return;
+                    Err(err) => {
+                        boot_log(&format!("failed to hook GameInputCreate IAT: {err}"));
+                        BOOTSTRAP_READY.store(true, Ordering::Release);
+                        return;
+                    }
                 }
             }
         }
+        #[cfg(not(any(feature = "host-lmb", feature = "host-vodka")))]
+        let _ = gameinput_iat_rva;
 
         // 3. Restore any older hooks placed by deferred-mod hosts (e.g. Tequila).
         //    Skip restoring prompt hooks on Tequila Native cold start (already
@@ -457,18 +568,23 @@ mod entry {
                 larp_hle::modules::gameinput::mouse::AutoCenterMode::Off,
             );
         }
-        // SAFETY: verified retail build 1.0.2.1 mapped at `title_img.base`.
-        let native_wrapped = unsafe { native_pad::install(title_img.base) };
-        boot_log(&format!("native_pad::install={native_wrapped}"));
+        #[cfg(any(feature = "host-tequila", feature = "host-vodka"))]
+        {
+            // SAFETY: verified retail build 1.0.2.1 mapped at `title_img.base`.
+            let native_wrapped = unsafe { native_pad::install(title_img.base) };
+            boot_log(&format!("native_pad::install={native_wrapped}"));
+        }
 
         if !prompts_installed_early {
             prompts::install(&title_img, saved_prompts);
         }
+        #[cfg(feature = "host-tequila")]
         if reloading {
             larp_game::prompts::hook::assume_hot_reload_ready();
         }
         larp_hle::modules::gameinput::install_dualsense_triggers();
 
+        #[cfg(feature = "host-lmb")]
         if let Some(setter) = bridge_setter {
             // SAFETY: the cooperating host retains this DLL for the process lifetime.
             if unsafe { setter(sample_host_pad as *const () as usize) } != 0 {

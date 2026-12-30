@@ -51,6 +51,7 @@ const CONFLICTING_CODE_SITES: &[(usize, usize)] = &[
 
 /// Retail build 1.0.2.1 original bytes for hook sites that rebuilt native
 /// launchers (such as LarpMoreBetter) statically bake detours into on disk.
+#[cfg(feature = "host-lmb")]
 const RETAIL_ORIGINAL_SITES: &[(usize, &[u8])] = &[
     (0x00e4_e3d0, &[0x41, 0x57, 0x41, 0x56, 0x56]), // mousehook LOOK_PULL
     (0x0232_2ea0, &[0x41, 0x57, 0x41, 0x56, 0x41]), // mapmouse MAP_UPDATE_ENTRY
@@ -190,9 +191,17 @@ pub fn find_title_module(self_module: HMODULE) -> Option<TitleImage> {
         let Ok(pe_bytes) = std::fs::read(&path) else {
             continue;
         };
-        let Ok(info) =
-            ImageInfo::parse(&pe_bytes).or_else(|_| ImageInfo::parse_without_imports(&pe_bytes))
-        else {
+        let parsed = {
+            #[cfg(feature = "host-lmb")]
+            {
+                ImageInfo::parse(&pe_bytes).or_else(|_| ImageInfo::parse_without_imports(&pe_bytes))
+            }
+            #[cfg(not(feature = "host-lmb"))]
+            {
+                ImageInfo::parse(&pe_bytes)
+            }
+        };
+        let Ok(info) = parsed else {
             continue;
         };
         if !matches_retail_build_bytes(&pe_bytes, &info) {
@@ -230,6 +239,7 @@ pub fn restore_conflicting_non_prompt_hooks(title: &TitleImage) -> usize {
             restored += 1;
         }
     }
+    #[cfg(feature = "host-lmb")]
     for &(rva, retail) in RETAIL_ORIGINAL_SITES {
         if restore_retail_bytes(title, rva, retail) {
             restored += 1;
@@ -246,10 +256,19 @@ pub fn restore_conflicting_hooks(title: &TitleImage) -> usize {
     let mut restored = restore_conflicting_non_prompt_hooks(title);
 
     let key_prompts = larp_game::KNOWN_BUILDS[0].key_prompts;
+    #[cfg(feature = "host-lmb")]
     if restore_retail_bytes(
         title,
         key_prompts.class_lookup.0 as usize,
         key_prompts.class_lookup_entry,
+    ) {
+        restored += 1;
+    }
+    #[cfg(not(feature = "host-lmb"))]
+    if restore_code_site(
+        title,
+        key_prompts.class_lookup.0 as usize,
+        key_prompts.class_lookup_entry.len(),
     ) {
         restored += 1;
     }
@@ -272,7 +291,7 @@ pub fn restore_conflicting_hooks(title: &TitleImage) -> usize {
 /// boot-time `Request::HandedOver` `input_icons.gfx` cache so every Scaleform
 /// VM (including all TV console games) keeps receiving rewritten keycap SWFs
 /// across unlimited hot-reloads.
-#[cfg(windows)]
+#[cfg(all(windows, feature = "host-tequila"))]
 pub fn restore_all_mod_hooks(title: &TitleImage) -> usize {
     let mut restored = 0usize;
     if write_if_different((title.base + UPDATE_CALL_RVA) as *mut u8, &UPDATE_CALL_BYTES) {
@@ -283,10 +302,19 @@ pub fn restore_all_mod_hooks(title: &TitleImage) -> usize {
     }
     restored += restore_conflicting_non_prompt_hooks(title);
     let key_prompts = larp_game::KNOWN_BUILDS[0].key_prompts;
+    #[cfg(feature = "host-lmb")]
     if restore_retail_bytes(
         title,
         key_prompts.class_lookup.0 as usize,
         key_prompts.class_lookup_entry,
+    ) {
+        restored += 1;
+    }
+    #[cfg(not(feature = "host-lmb"))]
+    if restore_code_site(
+        title,
+        key_prompts.class_lookup.0 as usize,
+        key_prompts.class_lookup_entry.len(),
     ) {
         restored += 1;
     }
@@ -296,7 +324,7 @@ pub fn restore_all_mod_hooks(title: &TitleImage) -> usize {
     restored
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "host-tequila"))]
 fn write_if_different(live_ptr: *mut u8, orig: &[u8]) -> bool {
     // SAFETY: verified RVA inside the mapped title image.
     let live = unsafe { std::slice::from_raw_parts(live_ptr, orig.len()) };
@@ -324,7 +352,7 @@ fn restore_code_site(title: &TitleImage, rva: usize, len: usize) -> bool {
     write_executable_bytes(live_ptr, orig)
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "host-lmb"))]
 fn restore_retail_bytes(title: &TitleImage, rva: usize, retail: &[u8]) -> bool {
     if rva + retail.len() > title.size {
         return false;
