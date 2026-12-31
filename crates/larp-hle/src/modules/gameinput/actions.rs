@@ -1514,6 +1514,7 @@ pub(super) fn new_video_game_menu_active() -> bool { NEW_VIDEO_GAME_MENU_ACTIVE.
 pub(super) fn video_game_menu_active() -> bool { VIDEO_GAME_MENU_ACTIVE.load(Ordering::Acquire) }
 
 pub(super) fn wardrobe_active() -> bool { CURRENT_SCENE.load(Ordering::Acquire) == Scene::Wardrobe as u8 }
+pub(super) fn browse_scene_active() -> bool { CURRENT_SCENE.load(Ordering::Acquire) == Scene::Browse as u8 }
 
 pub(super) fn television_active() -> bool { CURRENT_SCENE.load(Ordering::Acquire) == Scene::Television as u8 }
 
@@ -1710,7 +1711,7 @@ fn scene_bindings(scene: Scene, base: &[Binding], hashes: &[u32], custom: &HashM
         Scene::Drone => &[(6, "L, -J"), (178, "I"), (179, "K"), (218, "D, -A"), (224, "S, -W"), (235, "Q"), (236, "E")],
         // The mouse turns the paper as it does without a scene (the base `MouseX`/`MouseY`), with I/J/K/L beside it.
         Scene::PaperInspect => &[(116, "MouseX, L, -J"), (117, "MouseY, K, -I"), (426, "R")],
-        Scene::Browse => &[(6, "L, -J"), (7, "K, -I"), (426, "R"), (699, "L, -J"), (700, "K, -I")],
+        Scene::Browse => &[(6, "MouseX, L, -J"), (7, "MouseY, K, -I"), (426, "R"), (699, "MouseX, L, -J"), (700, "MouseY, K, -I")],
         Scene::GrappleCounter => &[(321, "Mouse1"), (322, "Mouse1")],
         Scene::Meditation => &[(650, "R"), (697, "D, -A"), (698, "S, -W"), (699, "L, -J"), (700, "K, -I"), (707, "Mouse1"), (708, "Mouse2")],
         Scene::Fishing => &[],
@@ -2976,7 +2977,7 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
             if flight_action_uses_pad(seat, hash, hashes) { continue; }
             if map_events && (Some(hash) == hashes.get(517).copied() || Some(hash) == hashes.get(519).copied()) { continue; }
             if world_mouse && scene != Scene::Radar && hashes.get(563..=581).is_some_and(|cursor| cursor.contains(&hash)) { continue; }
-            let direct_look = crate::mousehook::active() && !foot_shop && (Some(hash) == hashes.get(6).copied() || Some(hash) == hashes.get(7).copied());
+            let direct_look = crate::mousehook::active() && !foot_shop && scene != Scene::Browse && (Some(hash) == hashes.get(6).copied() || Some(hash) == hashes.get(7).copied());
             let action_buttons = gym_action_buttons(hash, hashes, if counter_mouse { buttons & !mouse::MB_LEFT } else { buttons }, gym_enabled);
             let binding_keys = if scene == Scene::GrappleCounter { counter_filtered.as_slice() } else { game_keys };
             let action_wheel = if scene == Scene::Fishing || (phone_home && [380, 381, 389, 414, 415, 429, 430, 435, 436, 437, 438]
