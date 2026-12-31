@@ -1137,16 +1137,15 @@ unsafe extern "system" fn class_lookup(vm: usize, domain: usize, out: *mut u32, 
             if unsafe { holds_object(out) } { return; }
         }
     }
-    if pick() == Some(Style::KeyCaps) && super::actions::mouse_left_stick_active()
-        && matches!(
-            asked,
-            Some(
-                b"platform_xbsx.input_icons.Main_Button_16" | b"platform_xbsx.input_icons.Main_Button_17"
-                | b"platform_xbsx.input_icons.Main_Button_20" | b"platform_xbsx.input_icons.Main_Button_58"
-                | b"larp_live.input_icons.Main_Button_16" | b"larp_live.input_icons.Main_Button_17"
-                | b"larp_live.input_icons.Main_Button_20" | b"larp_live.input_icons.Main_Button_58"
-            )
-        )
+    if pick() == Some(Style::KeyCaps)
+        && (super::actions::mouse_left_stick_active() || super::actions::timed_mouse_active())
+        && let Some(bytes) = asked
+        && let Some(suffix) = bytes
+            .strip_prefix(b"platform_xbsx.input_icons.Main_Button_")
+            .or_else(|| bytes.strip_prefix(b"platform_live.input_icons.Main_Button_"))
+            .or_else(|| bytes.strip_prefix(b"larp_live.input_icons.Main_Button_"))
+        && let Some(id) = std::str::from_utf8(suffix).ok().and_then(|s| s.parse::<u32>().ok())
+        && matches!(id, 12..=20 | 58 | 10004..=10007 | 10011 | 10013)
     {
         let mouse = b"platform_xbsx.input_icons.Main_Button_9220";
         // SAFETY: the original lookup accepts this static class name and the caller's output.

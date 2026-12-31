@@ -3718,7 +3718,12 @@ fn accumulate_mouse_motion(dx: i32, dy: i32) {
         note_kbm_activity();
         super::note_input(super::LastInput::KeyboardMouse);
     }
-    if !right_stick_mouse_active() { crate::mousehook::add_motion(dx, dy); }
+    if !right_stick_mouse_active()
+        && !super::actions::shop_return_context_active()
+        && !super::actions::browse_scene_active()
+    {
+        crate::mousehook::add_motion(dx, dy);
+    }
 }
 
 #[cfg(windows)]

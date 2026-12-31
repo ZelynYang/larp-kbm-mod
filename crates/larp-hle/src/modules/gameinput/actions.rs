@@ -1514,6 +1514,7 @@ pub(super) fn new_video_game_menu_active() -> bool { NEW_VIDEO_GAME_MENU_ACTIVE.
 pub(super) fn video_game_menu_active() -> bool { VIDEO_GAME_MENU_ACTIVE.load(Ordering::Acquire) }
 
 pub(super) fn wardrobe_active() -> bool { CURRENT_SCENE.load(Ordering::Acquire) == Scene::Wardrobe as u8 }
+pub(super) fn browse_scene_active() -> bool { CURRENT_SCENE.load(Ordering::Acquire) == Scene::Browse as u8 }
 
 pub(super) fn television_active() -> bool { CURRENT_SCENE.load(Ordering::Acquire) == Scene::Television as u8 }
 
@@ -1708,9 +1709,9 @@ fn scene_bindings(scene: Scene, base: &[Binding], hashes: &[u32], custom: &HashM
         Scene::BombPlacement => &[(64, "R"), (460, "R"), (650, "R")],
         Scene::Nightclub => &[(426, "R"), (449, "1, -2"), (450, "3, -4"), (803, "Q"), (804, "E")],
         Scene::Drone => &[(6, "L, -J"), (178, "I"), (179, "K"), (218, "D, -A"), (224, "S, -W"), (235, "Q"), (236, "E")],
-        // The mouse turns the paper as it does without a scene (the base `MouseX`/`MouseY`), with I/J/K/L beside it.
-        Scene::PaperInspect => &[(116, "MouseX, L, -J"), (117, "MouseY, K, -I"), (426, "R")],
-        Scene::Browse => &[(6, "L, -J"), (7, "K, -I"), (426, "R"), (699, "L, -J"), (700, "K, -I")],
+        // The mouse turns the paper as it does without a scene (the base `MouseX`/`MouseY`), with W/A/S/D beside it.
+        Scene::PaperInspect => &[(116, "MouseX, D, -A"), (117, "MouseY, S, -W"), (426, "R")],
+        Scene::Browse => &[(6, "MouseX, L, -J"), (7, "MouseY, K, -I"), (426, "R"), (699, "MouseX, L, -J"), (700, "MouseY, K, -I")],
         Scene::GrappleCounter => &[(321, "Mouse1"), (322, "Mouse1")],
         Scene::Meditation => &[(650, "R"), (697, "D, -A"), (698, "S, -W"), (699, "L, -J"), (700, "K, -I"), (707, "Mouse1"), (708, "Mouse2")],
         Scene::Fishing => &[],
@@ -2628,13 +2629,14 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
     }
     let timed = enabled && mouse::mouse_captured() && controls.timed();
     larp_game::prompts::timed_mouse_prompt(timed);
-    thread_local! { static TIMED_POSITION: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((0.0, 0.0)) }; }
-    let timed_position = TIMED_POSITION.with(|position| {
-        let (x, y) = position.get();
+    let timed_position = {
+        static TIMED_POSITION: Mutex<(f32, f32)> = Mutex::new((0.0, 0.0));
+        let mut position = TIMED_POSITION.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y) = *position;
         let next = if timed { ((x + dx).clamp(-1.0, 1.0), (y + dy).clamp(-1.0, 1.0)) } else { (0.0, 0.0) };
-        position.set(next);
+        *position = next;
         next
-    });
+    };
     let pool_aim = enabled && mouse::mouse_captured() && contexts.contains(&0x58d7_da3c) && buttons & mouse::MB_RIGHT != 0;
     if POOL_AIMING.swap(pool_aim, Ordering::AcqRel) != pool_aim {
         mouse::pool_motion();
@@ -2976,7 +2978,7 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
             if flight_action_uses_pad(seat, hash, hashes) { continue; }
             if map_events && (Some(hash) == hashes.get(517).copied() || Some(hash) == hashes.get(519).copied()) { continue; }
             if world_mouse && scene != Scene::Radar && hashes.get(563..=581).is_some_and(|cursor| cursor.contains(&hash)) { continue; }
-            let direct_look = crate::mousehook::active() && (Some(hash) == hashes.get(6).copied() || Some(hash) == hashes.get(7).copied());
+            let direct_look = crate::mousehook::active() && !foot_shop && scene != Scene::Browse && (Some(hash) == hashes.get(6).copied() || Some(hash) == hashes.get(7).copied());
             let action_buttons = gym_action_buttons(hash, hashes, if counter_mouse { buttons & !mouse::MB_LEFT } else { buttons }, gym_enabled);
             let binding_keys = if scene == Scene::GrappleCounter { counter_filtered.as_slice() } else { game_keys };
             let action_wheel = if scene == Scene::Fishing || (phone_home && [380, 381, 389, 414, 415, 429, 430, 435, 436, 437, 438]
@@ -3466,19 +3468,18 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
     }
     let frame_now = Instant::now();
     let mouse_left_stick = {
-        thread_local! {
-            static MOUSE_LEFT_STICK_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
-        }
+        static MOUSE_LEFT_STICK_AT: Mutex<Option<Instant>> = Mutex::new(None);
         let eligible = enabled && contexts.contains(&name_hash("OnFoot"))
             && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
+        let mut at = MOUSE_LEFT_STICK_AT.lock().unwrap_or_else(|e| e.into_inner());
         if !eligible {
-            MOUSE_LEFT_STICK_AT.with(|at| at.set(None));
+            *at = None;
             false
         } else {
             if contexts.contains(&0x3a69_067b) {
-                MOUSE_LEFT_STICK_AT.with(|at| at.set(Some(frame_now)));
+                *at = Some(frame_now);
             }
-            MOUSE_LEFT_STICK_AT.with(|at| at.get().is_some_and(|seen| frame_now.saturating_duration_since(seen) <= Duration::from_millis(300)))
+            at.is_some_and(|seen| frame_now.saturating_duration_since(seen) <= Duration::from_millis(300))
         }
     };
     MOUSE_LEFT_STICK_ACTIVE.store(mouse_left_stick, Ordering::Release);
