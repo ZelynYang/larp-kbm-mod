@@ -715,7 +715,7 @@ const NIGHTCLUB_LOOK_TOKEN: &[u8] = b"INPUTHC_0x4685aa33,INPUTHC_0x60c65eb4";
 
 fn nightclub_icons(
     token: &[u8],
-    effects: bool,
+    _effects: bool,
     keys: Option<NightclubKeys>,
     drawn: &HashSet<u32>,
 ) -> Option<Vec<u32>> {
@@ -724,7 +724,9 @@ fn nightclub_icons(
         NIGHTCLUB_CANCEL_TOKEN => std::slice::from_ref(&keys.cancel),
         NIGHTCLUB_LOOK_TOKEN => &keys.look,
         NIGHTCLUB_PAIR_TOKEN => &keys.pair,
-        b"INPUTHC_0xc7b5340a" if effects => &[Some(MOUSE_LEFT)],
+        b"INPUTHC_0xc7b5340a" | b"INPUT_FRONTEND_ACCEPT"
+        | b"INPUTHC_0x43dbf61f" | b"INPUT_GAME_MENU_ACCEPT" => &[Some(MOUSE_LEFT)],
+        b"INPUTHC_0xfbd7b3e6" | b"INPUT_GAME_MENU_OPTION" => &[Some(u32::from(b'R'))],
         b"INPUTHC_0xf431d57a,INPUTHC_0x226eb1ef" => &[Some(MOVE_CLUSTER)],
         _ => return None,
     };
