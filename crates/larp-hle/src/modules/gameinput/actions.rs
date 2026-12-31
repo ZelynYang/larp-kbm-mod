@@ -1709,8 +1709,8 @@ fn scene_bindings(scene: Scene, base: &[Binding], hashes: &[u32], custom: &HashM
         Scene::BombPlacement => &[(64, "R"), (460, "R"), (650, "R")],
         Scene::Nightclub => &[(426, "R"), (449, "1, -2"), (450, "3, -4"), (803, "Q"), (804, "E")],
         Scene::Drone => &[(6, "L, -J"), (178, "I"), (179, "K"), (218, "D, -A"), (224, "S, -W"), (235, "Q"), (236, "E")],
-        // The mouse turns the paper as it does without a scene (the base `MouseX`/`MouseY`), with I/J/K/L beside it.
-        Scene::PaperInspect => &[(116, "MouseX, L, -J"), (117, "MouseY, K, -I"), (426, "R")],
+        // The mouse turns the paper as it does without a scene (the base `MouseX`/`MouseY`), with W/A/S/D beside it.
+        Scene::PaperInspect => &[(116, "MouseX, D, -A"), (117, "MouseY, S, -W"), (426, "R")],
         Scene::Browse => &[(6, "MouseX, L, -J"), (7, "MouseY, K, -I"), (426, "R"), (699, "MouseX, L, -J"), (700, "MouseY, K, -I")],
         Scene::GrappleCounter => &[(321, "Mouse1"), (322, "Mouse1")],
         Scene::Meditation => &[(650, "R"), (697, "D, -A"), (698, "S, -W"), (699, "L, -J"), (700, "K, -I"), (707, "Mouse1"), (708, "Mouse2")],

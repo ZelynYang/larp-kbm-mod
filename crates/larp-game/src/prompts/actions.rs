@@ -1529,9 +1529,11 @@ fn inspect_rotation_group(token: &[u8], actions: Option<[u32; 2]>, bindings: &Ha
     // The pair of keys, alone or after the axis's mouse source (a paper turns with both).
     let keys = |action: &u32, mouse: u32, keys: [u32; 2]| bindings.get(action)
         .is_some_and(|sources| sources.strip_prefix(&[mouse]).unwrap_or(sources) == keys);
-    if !drawn.contains(&LOOK_CLUSTER)
-        || !keys(&x, 0x100a, [b'L' as u32, b'J' as u32])
-        || !keys(&y, 0x100b, [b'K' as u32, b'I' as u32]) { return None; }
+    let wasd = keys(&x, 0x100a, [b'D' as u32, b'A' as u32])
+        && keys(&y, 0x100b, [b'S' as u32, b'W' as u32]);
+    let ijkl = keys(&x, 0x100a, [b'L' as u32, b'J' as u32])
+        && keys(&y, 0x100b, [b'K' as u32, b'I' as u32]);
+    if !(wasd && drawn.contains(&MOVE_CLUSTER)) && !(ijkl && drawn.contains(&LOOK_CLUSTER)) { return None; }
     let mut found = [false; 2];
     for part in token.split(|&b| b == b',') {
         let hashes = if part.starts_with(b"INPUTHC_") { vec![action_hash(part)?] }
@@ -1541,7 +1543,9 @@ fn inspect_rotation_group(token: &[u8], actions: Option<[u32; 2]>, bindings: &Ha
         for hash in hashes { if hash == x { found[0] = true; } if hash == y { found[1] = true; } }
     }
     if !found.into_iter().all(|value| value) { return None; }
-    if BROWSE_MOUSE.load(Ordering::Acquire) && drawn.contains(&MOUSE_MOVE) { Some(vec![10015]) } else { Some(vec![10014]) }
+    if BROWSE_MOUSE.load(Ordering::Acquire) && drawn.contains(&MOUSE_MOVE) { Some(vec![10015]) }
+    else if wasd { Some(vec![10013]) }
+    else { Some(vec![10014]) }
 }
 
 fn fishing_group(token: &[u8], actions: Option<[u32; 3]>, drawn: &HashSet<u32>, group: &mut impl FnMut(&[u8]) -> Option<Vec<u32>>) -> Option<Vec<u32>> {
