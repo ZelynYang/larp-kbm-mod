@@ -1215,6 +1215,7 @@ unsafe extern "C" fn scene_context(regs: *mut larp_loader::callhook::Regs) {
         0x8109_6616 => &MOSQUITO_CONTEXT_AT,
         0xb79e_b3b1 => &DRONE_CONTEXT_AT,
         0x4f7f_8071 => &CAMERA_VIEW_CONTEXT_AT,
+        0x836f_4ab0 => &CONTEXT_R_CONTEXT_AT,
         0x947a_35e5 | 0x929e_0a34 => { ACTIVE_TV_GAME.store(1, Ordering::Release); return; }
         0xc8a2_cac4 => {
             ACTIVE_TV_GAME.store(2, Ordering::Release);
@@ -2604,7 +2605,8 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
     if contexts.contains(&0x836f_4ab0) { CONTEXT_R_CONTEXT_AT.store(now.saturating_add(1), Ordering::Release); }
     if !contexts.contains(&name_hash("OnFoot")) || contexts.contains(&0x4418_df2d) || contexts.contains(&0xd60d_9673) { CONTEXT_R_CONTEXT_AT.store(0, Ordering::Release); }
     let context_r_at = CONTEXT_R_CONTEXT_AT.load(Ordering::Acquire);
-    let context_r = enabled && mouse::mouse_captured() && context_r_at != 0 && now.saturating_sub(context_r_at - 1) <= 300_000;
+    let context_r_prompt = enabled && context_r_at != 0 && now.saturating_sub(context_r_at - 1) <= 300_000;
+    let context_r = context_r_prompt && mouse::mouse_captured();
     CONTEXT_R_ACTIVE.store(context_r, Ordering::Release);
     if contexts.contains(&0x313f_c4c4) { SERVE_CONTEXT_AT.store(now.saturating_add(1), Ordering::Release); }
     if !contexts.contains(&name_hash("OnFoot")) || contexts.contains(&0x4418_df2d) || contexts.contains(&0xd60d_9673) { SERVE_CONTEXT_AT.store(0, Ordering::Release); }
@@ -2800,7 +2802,7 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
     larp_game::prompts::withdraw_prompt(withdraw || cash_prompt);
     let cash_exit = cash_prompt && !contexts.contains(&0x495b_b41a)
         && controls.state(hashes[425]) == 1 && controls.state(hashes[426]) == 1;
-    larp_game::prompts::cash_exit_prompt(cash_exit);
+    larp_game::prompts::cash_exit_prompt(cash_exit || context_r_prompt);
     let atm = enabled && contexts.contains(&name_hash("OnFoot")) && contexts.contains(&0x7685_4af7)
         && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
     larp_game::prompts::atm_prompt(atm);
