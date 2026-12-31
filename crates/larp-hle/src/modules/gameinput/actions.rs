@@ -2976,7 +2976,7 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
             if flight_action_uses_pad(seat, hash, hashes) { continue; }
             if map_events && (Some(hash) == hashes.get(517).copied() || Some(hash) == hashes.get(519).copied()) { continue; }
             if world_mouse && scene != Scene::Radar && hashes.get(563..=581).is_some_and(|cursor| cursor.contains(&hash)) { continue; }
-            let direct_look = crate::mousehook::active() && (Some(hash) == hashes.get(6).copied() || Some(hash) == hashes.get(7).copied());
+            let direct_look = crate::mousehook::active() && !foot_shop && (Some(hash) == hashes.get(6).copied() || Some(hash) == hashes.get(7).copied());
             let action_buttons = gym_action_buttons(hash, hashes, if counter_mouse { buttons & !mouse::MB_LEFT } else { buttons }, gym_enabled);
             let binding_keys = if scene == Scene::GrappleCounter { counter_filtered.as_slice() } else { game_keys };
             let action_wheel = if scene == Scene::Fishing || (phone_home && [380, 381, 389, 414, 415, 429, 430, 435, 436, 437, 438]
