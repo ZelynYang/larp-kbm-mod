@@ -52,7 +52,7 @@ pub(crate) const CATALOG: &[(&str, &str, &str, &str, &[&str])] = &[
     ("input_skip_cutscene", "[039] Skip Cutscene", "Space", "Action 39. PC convention; not individually gameplay-verified.", &["action_39"]),
     ("input_character_wheel", "[040] Character Wheel", "Alt", "Action 40. PC convention; not individually gameplay-verified.", &["action_40"]),
     ("action_41", "[041] Unidentified action", "Q", "Action 41. Meaning unverified. Suggested PC binding inferred from native input source(s) 0x300b; independently editable.", &[]),
-    ("action_42", "[042] Unidentified action", "Right", "Action 42. Meaning unverified. Suggested PC binding inferred from native input source(s) 0x3001; independently editable.", &[]),
+    ("action_42", "[042] Unidentified action", "V", "Action 42. Meaning unverified. Suggested PC binding inferred from native input source(s) 0x3001; independently editable.", &[]),
     ("action_43", "[043] Unidentified action", "none", "Action 43. No registered action or default input source in the observed session; meaning unknown.", &[]),
     ("action_44", "[044] Unidentified action", "R", "Action 44. Meaning unverified. Suggested PC binding inferred from native input source(s) 0x3007; independently editable.", &[]),
     ("input_multiplayer_info", "[045] Multiplayer Info", "Alt", "Action 45. PC convention; not individually gameplay-verified.", &["action_45"]),
@@ -3404,6 +3404,10 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
                 current.only(hashes[index], mouse::bound_vk_held(keys, buttons, key));
             }
         }
+    }
+    if enabled && scene == Scene::Normal && mouse::bound_vk_held(keys, buttons, b'V') {
+        current.insert(hashes[42], 1.0);
+        current.remove(hashes[1]);
     }
     if outfit_save {
         let held = mouse::bound_vk_held(keys, buttons, b'F');

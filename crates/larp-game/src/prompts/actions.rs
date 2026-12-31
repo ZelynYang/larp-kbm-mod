@@ -795,6 +795,8 @@ pub(super) fn input_icons(token: &[u8], mut group: impl FnMut(&[u8]) -> Option<V
         && DRAWN.get()?.contains(&u32::from(b'W')) && DRAWN.get()?.contains(&u32::from(b'S')) {
         return Some(vec![FIRST_ICON + u32::from(b'W'), FIRST_ICON + u32::from(b'S')]);
     }
+    if matches!(token, b"INPUT_SHOW_SWITCH_CHARACTER" | b"INPUTHC_0xf72f6de8" | b"INPUT_42")
+        && DRAWN.get()?.contains(&u32::from(b'V')) { return Some(vec![FIRST_ICON + u32::from(b'V')]); }
     if BUDDY_AVAILABLE.load(Ordering::Acquire) {
         let key = match token {
             b"INPUTHC_0x771d6e13" => { BUDDY_SPLIT_SHOWN.store(true, Ordering::Release); Some(0x20) },
