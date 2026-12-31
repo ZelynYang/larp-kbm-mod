@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use larp_formats::gfx;
 
@@ -222,6 +222,7 @@ static SHOP_UNLOAD: AtomicBool = AtomicBool::new(false);
 static AUTOPILOT: AtomicBool = AtomicBool::new(false);
 static WITHDRAW: AtomicBool = AtomicBool::new(false);
 static CASH_EXIT: AtomicBool = AtomicBool::new(false);
+static SERVE_ACTION: AtomicU32 = AtomicU32::new(0);
 static ATM: AtomicBool = AtomicBool::new(false);
 static MAP_MENU: AtomicBool = AtomicBool::new(false);
 static ARCADE_SELECTION: AtomicBool = AtomicBool::new(false);
@@ -370,6 +371,7 @@ pub fn shop_unload_prompt(active: bool) { SHOP_UNLOAD.store(active, Ordering::Re
 pub fn autopilot_prompt(active: bool) { AUTOPILOT.store(active, Ordering::Release); }
 pub fn withdraw_prompt(active: bool) { WITHDRAW.store(active, Ordering::Release); }
 pub fn cash_exit_prompt(active: bool) { CASH_EXIT.store(active, Ordering::Release); }
+pub fn serve_prompt(action: Option<u32>) { SERVE_ACTION.store(action.unwrap_or(0), Ordering::Release); }
 /// Selects keyboard and mouse prompts for the ATM interface.
 pub fn atm_prompt(active: bool) { ATM.store(active, Ordering::Release); }
 pub fn map_menu_prompt(active: bool) { MAP_MENU.store(active, Ordering::Release); }
@@ -930,6 +932,13 @@ pub(super) fn input_icons(token: &[u8], mut group: impl FnMut(&[u8]) -> Option<V
     if CASH_EXIT.load(Ordering::Acquire)
         && matches!(token, b"INPUT_GAME_MENU_CANCEL" | b"INPUTHC_0x308588e6" | b"INPUT_426")
         && DRAWN.get()?.contains(&u32::from(b'R')) { return Some(vec![FIRST_ICON + u32::from(b'R')]); }
+    let serve_hash = SERVE_ACTION.load(Ordering::Acquire);
+    if serve_hash != 0
+        && (token == b"INPUT_764" || token_actions(token, &mut group).as_deref() == Some(&[serve_hash]))
+        && DRAWN.get()?.contains(&u32::from(b'E'))
+    {
+        return Some(vec![FIRST_ICON + u32::from(b'E')]);
+    }
     if WITHDRAW.load(Ordering::Acquire) {
         if matches!(token, b"INPUTHC_0xcbd5b26e,INPUTHC_0x110ad1d2" | b"INPUTHC_0x110ad1d2,INPUTHC_0xcbd5b26e") && DRAWN.get()?.contains(&u32::from(b'Q')) && DRAWN.get()?.contains(&u32::from(b'E')) { return Some(vec![FIRST_ICON + u32::from(b'Q'), FIRST_ICON + u32::from(b'E')]); }
         if matches!(token, b"INPUTHC_0xad7fcc5b,INPUTHC_0x65f9ec5b" | b"INPUTHC_0x65f9ec5b,INPUTHC_0xad7fcc5b") && DRAWN.get()?.contains(&u32::from(b'A')) && DRAWN.get()?.contains(&u32::from(b'D')) { return Some(vec![FIRST_ICON + u32::from(b'A'), FIRST_ICON + u32::from(b'D')]); }
