@@ -1391,9 +1391,9 @@ pub(super) fn pool_placement_original_icons(original: &[u32]) -> Option<Vec<u32>
 }
 
 pub(super) fn mouse_left_stick_original_icons(original: &[u32]) -> Option<Vec<u32>> {
-    if !mouse_left_stick_active() || !DRAWN.get()?.contains(&MOUSE_MOVE) { return None; }
-    if !original.iter().any(|id| matches!(id, 16 | 17 | 20 | 58)) { return None; }
-    Some(original.iter().map(|&id| if matches!(id, 16 | 17 | 20 | 58) { FIRST_ICON + MOUSE_MOVE } else { id }).collect())
+    if (!mouse_left_stick_active() && !timed_mouse_active()) || !DRAWN.get()?.contains(&MOUSE_MOVE) { return None; }
+    if !original.iter().any(|id| matches!(id, 12..=20 | 58)) { return None; }
+    Some(original.iter().map(|&id| if matches!(id, 12..=20 | 58) { FIRST_ICON + MOUSE_MOVE } else { id }).collect())
 }
 
 pub(super) fn gym_space_original_icons(original: &[u32]) -> Option<Vec<u32>> {

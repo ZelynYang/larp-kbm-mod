@@ -2629,13 +2629,14 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
     }
     let timed = enabled && mouse::mouse_captured() && controls.timed();
     larp_game::prompts::timed_mouse_prompt(timed);
-    thread_local! { static TIMED_POSITION: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((0.0, 0.0)) }; }
-    let timed_position = TIMED_POSITION.with(|position| {
-        let (x, y) = position.get();
+    let timed_position = {
+        static TIMED_POSITION: Mutex<(f32, f32)> = Mutex::new((0.0, 0.0));
+        let mut position = TIMED_POSITION.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y) = *position;
         let next = if timed { ((x + dx).clamp(-1.0, 1.0), (y + dy).clamp(-1.0, 1.0)) } else { (0.0, 0.0) };
-        position.set(next);
+        *position = next;
         next
-    });
+    };
     let pool_aim = enabled && mouse::mouse_captured() && contexts.contains(&0x58d7_da3c) && buttons & mouse::MB_RIGHT != 0;
     if POOL_AIMING.swap(pool_aim, Ordering::AcqRel) != pool_aim {
         mouse::pool_motion();
@@ -3467,19 +3468,18 @@ fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
     }
     let frame_now = Instant::now();
     let mouse_left_stick = {
-        thread_local! {
-            static MOUSE_LEFT_STICK_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
-        }
+        static MOUSE_LEFT_STICK_AT: Mutex<Option<Instant>> = Mutex::new(None);
         let eligible = enabled && contexts.contains(&name_hash("OnFoot"))
             && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
+        let mut at = MOUSE_LEFT_STICK_AT.lock().unwrap_or_else(|e| e.into_inner());
         if !eligible {
-            MOUSE_LEFT_STICK_AT.with(|at| at.set(None));
+            *at = None;
             false
         } else {
             if contexts.contains(&0x3a69_067b) {
-                MOUSE_LEFT_STICK_AT.with(|at| at.set(Some(frame_now)));
+                *at = Some(frame_now);
             }
-            MOUSE_LEFT_STICK_AT.with(|at| at.get().is_some_and(|seen| frame_now.saturating_duration_since(seen) <= Duration::from_millis(300)))
+            at.is_some_and(|seen| frame_now.saturating_duration_since(seen) <= Duration::from_millis(300))
         }
     };
     MOUSE_LEFT_STICK_ACTIVE.store(mouse_left_stick, Ordering::Release);
