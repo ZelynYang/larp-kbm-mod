@@ -161,7 +161,7 @@ pub fn find_title_module(self_module: HMODULE) -> Option<TitleImage> {
         )
     };
     if ok == 0 {
-        return None;
+        return find_cnf_title();
     }
     let count = (needed as usize / std::mem::size_of::<HMODULE>()).min(modules.len());
     for &module in &modules[..count] {
@@ -216,8 +216,110 @@ pub fn find_title_module(self_module: HMODULE) -> Option<TitleImage> {
             info,
         });
     }
+    find_cnf_title()
+}
+
+#[cfg(all(windows, not(feature = "host-cnf")))]
+fn find_cnf_title() -> Option<TitleImage> {
     None
 }
+
+/// Discovers the manually-mapped title image placed by `cnf.exe` at its linked
+/// preferred base `0x140000000` (not registered in `K32EnumProcessModules`).
+#[cfg(all(windows, feature = "host-cnf"))]
+fn find_cnf_title() -> Option<TitleImage> {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
+
+    const CNF_TITLE_BASE: usize = 0x1_4000_0000;
+
+    fn is_readable(addr: usize, len: usize) -> bool {
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: querying memory protection at a candidate title address.
+        let got = unsafe {
+            VirtualQuery(
+                addr as *const c_void,
+                &mut mbi,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if got == 0 || mbi.State != MEM_COMMIT {
+            return false;
+        }
+        if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 || mbi.Protect == 0 {
+            return false;
+        }
+        let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+        addr.saturating_add(len) <= region_end
+    }
+
+    if !is_readable(CNF_TITLE_BASE, 0x1000)
+        || !is_readable(CNF_TITLE_BASE + UPDATE_CALL_RVA, UPDATE_CALL_BYTES.len())
+        || !is_readable(CNF_TITLE_BASE + SCENE_CTX_CALL_RVA, SCENE_CTX_CALL_BYTES.len())
+    {
+        return None;
+    }
+
+    // SAFETY: both addresses were verified committed and readable above.
+    let update_live = unsafe {
+        std::slice::from_raw_parts(
+            (CNF_TITLE_BASE + UPDATE_CALL_RVA) as *const u8,
+            UPDATE_CALL_BYTES.len(),
+        )
+    };
+    let scene_live = unsafe {
+        std::slice::from_raw_parts(
+            (CNF_TITLE_BASE + SCENE_CTX_CALL_RVA) as *const u8,
+            SCENE_CTX_CALL_BYTES.len(),
+        )
+    };
+    if update_live != UPDATE_CALL_BYTES || scene_live != SCENE_CTX_CALL_BYTES {
+        return None;
+    }
+
+    static CACHED_PE: OnceLock<Option<(PathBuf, Vec<u8>, ImageInfo)>> = OnceLock::new();
+    let cached = CACHED_PE.get_or_init(|| {
+        let mut candidates = Vec::new();
+        if let Some(arg1) = std::env::args_os().nth(1) {
+            candidates.push(PathBuf::from(arg1));
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA")
+            && let Ok(text) = std::fs::read_to_string(PathBuf::from(local).join("cnf").join("game.txt"))
+        {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                candidates.push(PathBuf::from(trimmed));
+            }
+        }
+        for path in candidates {
+            let Ok(pe_bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(info) = ImageInfo::parse(&pe_bytes) else {
+                continue;
+            };
+            if matches_retail_build_bytes(&pe_bytes, &info) {
+                return Some((path, pe_bytes, info));
+            }
+        }
+        None
+    });
+
+    let (path, pe_bytes, info) = cached.as_ref()?;
+    Some(TitleImage {
+        module: CNF_TITLE_BASE as HMODULE,
+        base: CNF_TITLE_BASE,
+        size: info.size_of_image as usize,
+        path: path.clone(),
+        pe_bytes: pe_bytes.clone(),
+        info: info.clone(),
+    })
+}
+
 
 /// Returns true if the host launcher already patched `UPDATE_CALL_RVA` (meaning
 /// built-in direct-action KBM is already active in this process).

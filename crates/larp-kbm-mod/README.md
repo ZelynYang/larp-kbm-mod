@@ -1,24 +1,38 @@
 # `larp-kbm-mod` (Direct-Action KBM Mod)
 
-Standalone `.dll` mod packaging Larpcity's official direct-action keyboard & mouse controls, map/menu mouse support, and live keyboard/controller button prompts for third-party Larp-based launchers (**Vodka**, **Tequila**, **Larp-more-better**, and **Larp**).
+Standalone `.dll` mod packaging Larpcity's official direct-action keyboard & mouse controls, map/menu mouse support, and live keyboard/controller button prompts for **Larp-more-better**, **Vodka / Vodka-Continued**, **Tequila**, and **CNF**.
 
 ## Build
 
+Build all four compile-time isolated host variants in one command:
+
 ```powershell
-cargo build --release -p larp-kbm-mod
+.\crates\larp-kbm-mod\build-hosts.ps1
 ```
 
-Output DLL: `target\release\larp_direct_action_kbm.dll`
+Or build an individual host variant directly:
+
+```powershell
+cargo build --release --locked -p larp-kbm-mod --no-default-features --features host-lmb
+cargo build --release --locked -p larp-kbm-mod --no-default-features --features host-vodka
+cargo build --release --locked -p larp-kbm-mod --no-default-features --features host-tequila
+cargo build --release --locked -p larp-kbm-mod --no-default-features --features host-cnf
+```
+
+Outputs in `target\release-hosts\`:
+- `larp_direct_action_kbm_lmb.dll` (`host-lmb`)
+- `larp_direct_action_kbm_vodka.dll` (`host-vodka`)
+- `larp_direct_action_kbm_tequila.dll` (`host-tequila`)
+- `cnf\avrt.dll` (`host-cnf`, drop-in `avrt.dll` proxy)
 
 ## Install (Out of the Box)
 
-Copy `larp_direct_action_kbm.dll` into your launcher's `mods` folder:
+- **Larp / Larp-more-better**: `Larp\bin\mods\larp_direct_action_kbm_lmb.dll` (or `Larp\mods\`)
+- **Vodka / Vodka-Continued**: `Vodka\bin\mods\larp_direct_action_kbm_vodka.dll` (or `Vodka-Continued\mods\`)
+- **Tequila**: `Tequila\mods\larp_direct_action_kbm_tequila.dll`
+- **CNF**: `cnf\bin\avrt.dll` (drop-in proxy next to `cnf.exe`, then run `launch.cmd`)
 
-- **Tequila**: `Tequila\mods\larp_direct_action_kbm.dll`
-- **Vodka**: `Vodka\bin\mods\larp_direct_action_kbm.dll`
-- **Larp / Larp-more-better**: `Larp\bin\mods\larp_direct_action_kbm.dll` (or `Larp\mods\`)
-
-No changes to the launcher executable are required.
+Keep only one KBM mod DLL in your launcher's `mods\` folder. No changes to the launcher executable are required.
 
 ## Configuration (`controls.ini`)
 

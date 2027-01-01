@@ -1,6 +1,6 @@
 [package]
 name = "larp-kbm-mod"
-description = "Standalone direct-action keyboard and mouse mod DLL for Larp, Vodka, and Tequila."
+description = "Standalone direct-action keyboard and mouse mod DLL for Larp, Vodka, Tequila, and CNF."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,6 +16,7 @@ default = ["host-lmb", "host-vodka", "host-tequila"]
 host-lmb = []
 host-vodka = []
 host-tequila = []
+host-cnf = []
 
 [dependencies]
 larp-core.workspace = true
