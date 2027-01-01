@@ -567,6 +567,71 @@ impl UiText {
     }
 }
 
+/// Returns whether `[addr, addr + len)` is committed and readable without
+/// triggering a demand-paged / `PAGE_NOACCESS` streaming fault (such as in
+/// hosts with a pager window).
+#[cfg(windows)]
+fn memory_readable(addr: usize, len: usize) -> bool {
+    #[repr(C)]
+    struct MemoryBasicInformation {
+        base_address: usize,
+        allocation_base: usize,
+        allocation_protect: u32,
+        partition_id: u16,
+        _pad: u16,
+        region_size: usize,
+        state: u32,
+        protect: u32,
+        kind: u32,
+        _pad2: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualQuery(
+            lp_address: *const c_void,
+            lp_buffer: *mut MemoryBasicInformation,
+            dw_length: usize,
+        ) -> usize;
+    }
+    const MEM_COMMIT: u32 = 0x1000;
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_GUARD: u32 = 0x100;
+
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    let mut cur = addr;
+    while cur < end {
+        let mut mbi: MemoryBasicInformation = unsafe { std::mem::zeroed() };
+        // SAFETY: querying memory protection of a candidate movie address.
+        let got = unsafe {
+            VirtualQuery(
+                cur as *const c_void,
+                &mut mbi,
+                size_of::<MemoryBasicInformation>(),
+            )
+        };
+        if got == 0
+            || mbi.state != MEM_COMMIT
+            || mbi.protect == 0
+            || (mbi.protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0
+        {
+            return false;
+        }
+        let next = mbi.base_address.saturating_add(mbi.region_size);
+        if next <= cur {
+            return false;
+        }
+        cur = next;
+    }
+    true
+}
+
+#[cfg(not(windows))]
+fn memory_readable(_addr: usize, _len: usize) -> bool {
+    true
+}
+
 /// A copy of the movie at `memory`; `None` when its header does not name
 /// an uncompressed movie of that length.
 ///
@@ -574,6 +639,9 @@ impl UiText {
 ///
 /// `memory` names bytes the title holds readable for this call.
 unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
+    if !memory_readable(memory.address, memory.len) {
+        return None;
+    }
     let from = memory.address as *const u8;
     // SAFETY: the first bytes of the ones the title names; `InMemory`
     // names at least a header's worth.

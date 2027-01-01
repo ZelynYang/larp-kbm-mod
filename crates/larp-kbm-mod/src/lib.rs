@@ -7,8 +7,10 @@
 //!
 //! Set `LARP_KBM_MOD=0` to disable this mod without removing the DLL.
 
+#[cfg(all(windows, feature = "host-cnf"))]
+pub mod cnf_proxy;
 pub mod hints_overlay;
-#[cfg(any(feature = "host-lmb", feature = "host-vodka"))]
+#[cfg(any(feature = "host-lmb", feature = "host-vodka", feature = "host-cnf"))]
 pub mod iat;
 #[cfg(any(feature = "host-tequila", feature = "host-vodka"))]
 pub mod native_pad;
@@ -24,10 +26,12 @@ pub const fn host_profile() -> &'static str {
         cfg!(feature = "host-lmb"),
         cfg!(feature = "host-vodka"),
         cfg!(feature = "host-tequila"),
+        cfg!(feature = "host-cnf"),
     ) {
-        (true, false, false) => "lmb",
-        (false, true, false) => "vodka",
-        (false, false, true) => "tequila",
+        (true, false, false, false) => "lmb",
+        (false, true, false, false) => "vodka",
+        (false, false, true, false) => "tequila",
+        (false, false, false, true) => "cnf",
         _ => "multi",
     }
 }
@@ -38,7 +42,7 @@ mod entry {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::PathBuf;
     use std::sync::OnceLock;
-    #[cfg(any(feature = "host-lmb", feature = "host-vodka"))]
+    #[cfg(any(feature = "host-lmb", feature = "host-vodka", feature = "host-cnf"))]
     use std::sync::atomic::AtomicU32;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
@@ -46,7 +50,7 @@ mod entry {
     use windows_sys::Win32::Foundation::HMODULE;
     use windows_sys::core::BOOL;
 
-    #[cfg(any(feature = "host-lmb", feature = "host-vodka"))]
+    #[cfg(any(feature = "host-lmb", feature = "host-vodka", feature = "host-cnf"))]
     use crate::iat;
     #[cfg(any(feature = "host-tequila", feature = "host-vodka"))]
     use crate::native_pad;
@@ -57,11 +61,11 @@ mod entry {
 
     static SELF_MODULE: AtomicUsize = AtomicUsize::new(0);
     static SAVED_PROMPTS: OnceLock<Option<String>> = OnceLock::new();
-    #[cfg(any(feature = "host-lmb", feature = "host-vodka"))]
+    #[cfg(any(feature = "host-lmb", feature = "host-vodka", feature = "host-cnf"))]
     static GAMEINPUT_IAT_BASE: AtomicUsize = AtomicUsize::new(0);
-    #[cfg(any(feature = "host-lmb", feature = "host-vodka"))]
+    #[cfg(any(feature = "host-lmb", feature = "host-vodka", feature = "host-cnf"))]
     static GAMEINPUT_IAT_RVA: AtomicU32 = AtomicU32::new(0);
-    #[cfg(any(feature = "host-lmb", feature = "host-vodka"))]
+    #[cfg(any(feature = "host-lmb", feature = "host-vodka", feature = "host-cnf"))]
     static GAMEINPUT_IAT_ORIG: AtomicUsize = AtomicUsize::new(0);
     #[cfg(feature = "host-lmb")]
     static HOST_BRIDGE_SETTER: AtomicUsize = AtomicUsize::new(0);
@@ -123,7 +127,7 @@ mod entry {
                 unsafe { set(0) };
             }
         }
-        #[cfg(any(feature = "host-lmb", feature = "host-vodka"))]
+        #[cfg(any(feature = "host-lmb", feature = "host-vodka", feature = "host-cnf"))]
         {
             let base = GAMEINPUT_IAT_BASE.swap(0, Ordering::AcqRel);
             let iat_rva = GAMEINPUT_IAT_RVA.swap(0, Ordering::AcqRel);
@@ -320,7 +324,7 @@ mod entry {
         #[cfg(feature = "host-tequila")]
         if !reloading && let Some(early_title) = title::find_title_module(self_mod) {
             let has_named_gi = {
-                #[cfg(any(feature = "host-lmb", feature = "host-vodka"))]
+                #[cfg(any(feature = "host-lmb", feature = "host-vodka", feature = "host-cnf"))]
                 {
                     // SAFETY: `early_title.base..+size` is the mapped retail title image.
                     let image_slice = unsafe {
@@ -328,7 +332,7 @@ mod entry {
                     };
                     iat::find_import_iat_rva(image_slice, "GameInputCreate").is_some()
                 }
-                #[cfg(not(any(feature = "host-lmb", feature = "host-vodka")))]
+                #[cfg(not(any(feature = "host-lmb", feature = "host-vodka", feature = "host-cnf")))]
                 {
                     false
                 }
@@ -368,7 +372,7 @@ mod entry {
                     }
                 };
                 let bound_iat: Option<u32> = {
-                    #[cfg(any(feature = "host-lmb", feature = "host-vodka"))]
+                    #[cfg(any(feature = "host-lmb", feature = "host-vodka", feature = "host-cnf"))]
                     {
                         // SAFETY: `found.base..found.base + found.size` is the mapped title image.
                         let image_slice = unsafe {
@@ -381,10 +385,10 @@ mod entry {
                             if legacy_vodka {
                                 return executable_address(address);
                             }
-                            address != 0
+                            address > 0x10000 && (address & (1usize << 63)) == 0
                         })
                     }
-                    #[cfg(not(any(feature = "host-lmb", feature = "host-vodka")))]
+                    #[cfg(not(any(feature = "host-lmb", feature = "host-vodka", feature = "host-cnf")))]
                     {
                         None
                     }
@@ -405,7 +409,13 @@ mod entry {
                 boot_log("timed out waiting for retail title image");
                 return;
             }
-            let wait = if started.elapsed() >= Duration::from_secs(5) { 50 } else { 5 };
+            let wait = if cfg!(feature = "host-cnf") && saw_title {
+                2
+            } else if started.elapsed() >= Duration::from_secs(5) {
+                50
+            } else {
+                5
+            };
             std::thread::sleep(Duration::from_millis(wait));
         };
 
@@ -489,7 +499,7 @@ mod entry {
 
         // 2. Hijack the title's `GameInputCreate` IAT slot when present (Classic Larp/Vodka
         //    or older LMB without `larp_set_external_pad_callback`).
-        #[cfg(any(feature = "host-lmb", feature = "host-vodka"))]
+        #[cfg(any(feature = "host-lmb", feature = "host-vodka", feature = "host-cnf"))]
         {
             #[cfg(feature = "host-lmb")]
             let use_host_bridge = bridge_setter.is_some();
@@ -504,6 +514,7 @@ mod entry {
                         GAMEINPUT_IAT_RVA.store(iat_rva, Ordering::Release);
                         GAMEINPUT_IAT_ORIG.store(prev, Ordering::Release);
                         boot_log(&format!("GameInputCreate IAT {iat_rva:#x} hooked (prev {prev:#x})"));
+                        #[cfg(not(feature = "host-cnf"))]
                         if prev != 0
                             && prev <= isize::MAX as usize
                             && prev != our_gameinput
@@ -527,14 +538,16 @@ mod entry {
                 }
             }
         }
-        #[cfg(not(any(feature = "host-lmb", feature = "host-vodka")))]
+        #[cfg(not(any(feature = "host-lmb", feature = "host-vodka", feature = "host-cnf")))]
         let _ = gameinput_iat_rva;
 
         // 3. Restore any older hooks placed by deferred-mod hosts (e.g. Tequila).
         //    Skip restoring prompt hooks on Tequila Native cold start (already
         //    installed early) and on hot-reload (`restore_all_mod_hooks` already
         //    restored reloadable sites while preserving `r1`'s `movie_address_builder`).
-        let restored = if prompts_installed_early || reloading {
+        let restored = if cfg!(feature = "host-cnf") {
+            0
+        } else if prompts_installed_early || reloading {
             title::restore_conflicting_non_prompt_hooks(&title_img)
         } else {
             title::restore_conflicting_hooks(&title_img)

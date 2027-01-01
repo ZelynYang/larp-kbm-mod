@@ -257,17 +257,20 @@ unsafe extern "system" fn mod_wndproc(
     if !host_overlay_managed()
         && matches!(msg, wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN) && (lparam & (1 << 30)) == 0 {
         let vk = (wparam & 0xFFFF) as u16;
-        if vk == 0x79 {
-            // VK_F10
-            let prev = host_f10_open();
+        let menu_vk: u16 = if cfg!(feature = "host-cnf") { 0x7A } else { 0x79 };
+        if vk == menu_vk {
+            let next = !host_f10_open();
             #[cfg(feature = "host-vodka")]
             if VODKA_HOST.load(Ordering::Acquire) {
-                update_vodka_menu(hwnd, !prev);
+                update_vodka_menu(hwnd, next);
             } else {
-                HOST_F10_OPEN.store(!prev, Ordering::Release);
+                HOST_F10_OPEN.store(next, Ordering::Release);
             }
             #[cfg(not(feature = "host-vodka"))]
-            HOST_F10_OPEN.store(!prev, Ordering::Release);
+            HOST_F10_OPEN.store(next, Ordering::Release);
+            if cfg!(feature = "host-cnf") && next {
+                larp_hle::modules::gameinput::mouse::set_capture(hwnd, false);
+            }
         } else if vk == 0x1B && host_f10_open() {
             #[cfg(feature = "host-vodka")]
             if VODKA_HOST.load(Ordering::Acquire) {
